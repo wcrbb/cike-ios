@@ -190,6 +190,44 @@ public final class Prefs {
         p.edit().putString("manual_ip", s == null ? "" : s.trim()).apply();
     }
 
+    // ---------- NAS / 云端同步服务器配置与历史局域网 IP 记忆 ----------
+    public boolean relayEnabled() { return p.getBoolean("relay_enabled", false); }
+    public void relayEnabled(boolean b) { p.edit().putBoolean("relay_enabled", b).apply(); }
+
+    public String relayUrl() { return p.getString("relay_url", ""); }
+    public void relayUrl(String s) {
+        p.edit().putString("relay_url", s == null ? "" : s.trim()).apply();
+    }
+
+    public String relayToken() { return p.getString("relay_token", ""); }
+    public void relayToken(String s) {
+        p.edit().putString("relay_token", s == null ? "" : s.trim()).apply();
+    }
+
+    public void rememberPeerIp(String peerId, String ip) {
+        if (peerId == null || peerId.isEmpty() || ip == null || ip.isEmpty()
+                || "127.0.0.1".equals(ip)) return;
+        try {
+            org.json.JSONObject o = new org.json.JSONObject(p.getString("peer_ips", "{}"));
+            o.put(peerId, ip);
+            p.edit().putString("peer_ips", o.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    public java.util.List<String> knownPeerIps() {
+        java.util.ArrayList<String> out = new java.util.ArrayList<>();
+        try {
+            org.json.JSONObject o = new org.json.JSONObject(p.getString("peer_ips", "{}"));
+            java.util.Iterator<String> it = o.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                String ip = o.optString(k, "").trim();
+                if (!ip.isEmpty() && !out.contains(ip)) out.add(ip);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
     public static String randomCode(int n) {
         java.security.SecureRandom r = new java.security.SecureRandom();
         StringBuilder s = new StringBuilder();

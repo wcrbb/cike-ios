@@ -114,7 +114,7 @@ public class EditorPage extends LinearLayout implements MainActivity.PickSink {
             fillDraftFrom(e.text, e.atts, e.hasLocation(),
                     e.lat, e.lon, e.accuracy, e.address, e.locationAt);
         }
-        d.visibility = e.visibility == null ? Models.VIS_PRIVATE : e.visibility;
+        d.visibility = e.visibility == null ? Models.VIS_OWNERS : e.visibility;
         d.sharedTo = e.sharedTo == null ? "" : e.sharedTo;
         d.editableTo = e.editableTo == null ? "" : e.editableTo;
         d.editAll = e.editAll;
@@ -736,6 +736,18 @@ public class EditorPage extends LinearLayout implements MainActivity.PickSink {
 
     // ---------- 发布时选「谁可以看」 ----------
 
+    private String visSummary() {
+        if (Models.VIS_ALL.equals(d.visibility)) return "所有人全部可看";
+        if (Models.VIS_PRIVATE.equals(d.visibility)) return "仅本人私密";
+        if (Models.VIS_MEMBERS.equals(d.visibility)) {
+            int n = 0;
+            if (d.sharedTo != null)
+                for (String s : d.sharedTo.split(",")) if (!s.isEmpty()) n++;
+            return "指定 " + n + " 台可看";
+        }
+        return "本人设备可看（默认）";
+    }
+
     private void refreshVisibility() {
         visRow.removeAllViews();
         LinearLayout l = Ui.row(getContext());
@@ -743,7 +755,7 @@ public class EditorPage extends LinearLayout implements MainActivity.PickSink {
         l.setPadding(Ui.dp(getContext(), 16), Ui.dp(getContext(), 14),
                 Ui.dp(getContext(), 14), Ui.dp(getContext(), 14));
         l.setClickable(true);
-        TextView t = Ui.tv(getContext(), "👥  谁可以看这一条  ›", 16, Ui.ACCENT, true);
+        TextView t = Ui.tv(getContext(), "👥  谁可以看：" + visSummary() + "  ›", 15, Ui.ACCENT, true);
         LinearLayout.LayoutParams p = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
         p.weight = 1;
         l.addView(t, p);
@@ -776,8 +788,9 @@ public class EditorPage extends LinearLayout implements MainActivity.PickSink {
                         d.sharedTo = sharedTo;
                         refreshVisibility();
                         save();
-                        h.toast(Models.VIS_PRIVATE.equals(vis) ? "已设为仅自己可见"
-                                : Models.VIS_ALL.equals(vis) ? "已设为全部可看"
+                        h.toast(Models.VIS_PRIVATE.equals(vis) ? "已设为仅本人私密"
+                                : Models.VIS_ALL.equals(vis) ? "已设为所有人全部可看"
+                                : Models.VIS_OWNERS.equals(vis) ? "已设为本人设备可看"
                                 : "已设为指定设备可见");
                     }
                 });
@@ -1304,7 +1317,7 @@ public class EditorPage extends LinearLayout implements MainActivity.PickSink {
                 d.address = o.optString("address", "");
                 if (d.address.isEmpty()) d.address = null;
             }
-            d.visibility = o.optString("visibility", Models.VIS_PRIVATE);
+            d.visibility = o.optString("visibility", Models.VIS_OWNERS);
             d.sharedTo = o.optString("shared_to", "");
             d.editableTo = o.optString("editable_to", "");
             d.editAll = o.optBoolean("edit_all", false);

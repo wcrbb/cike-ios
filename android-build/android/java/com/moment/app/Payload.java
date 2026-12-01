@@ -215,6 +215,8 @@ public final class Payload {
         o.put("is_admin", d.isAdmin);
         o.put("avatar", d.avatar == null ? "" : d.avatar);
         o.put("profile_rev", d.profileRev);
+        o.put("role", d.role == null || d.role.isEmpty() ? Models.ROLE_SELF : d.role);
+        o.put("guest_perm", d.guestPerm == null || d.guestPerm.isEmpty() ? Models.GUEST_SELECTED : d.guestPerm);
         return o;
     }
 
@@ -233,7 +235,30 @@ public final class Payload {
             d.isAdmin = o.optInt("is_admin", 0);
             d.avatar = o.optString("avatar", "");
             d.profileRev = o.optLong("profile_rev", 0L);
+            d.role = o.optString("role", Models.ROLE_SELF);
+            d.guestPerm = o.optString("guest_perm", Models.GUEST_SELECTED);
             return d;
+        } catch (Exception ex) { return null; }
+    }
+
+    public static JSONObject notebookJson(Models.Notebook n) throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("id", n.id);
+        o.put("name", n.name == null ? "随手记" : n.name);
+        o.put("created_at", n.createdAt);
+        o.put("deleted", n.deleted);
+        return o;
+    }
+
+    public static Models.Notebook parseNotebook(JSONObject o) {
+        if (o == null) return null;
+        try {
+            Models.Notebook n = new Models.Notebook();
+            n.id = o.getString("id");
+            n.name = o.optString("name", "随手记");
+            n.createdAt = o.optLong("created_at", System.currentTimeMillis());
+            n.deleted = o.optInt("deleted", 0);
+            return n;
         } catch (Exception ex) { return null; }
     }
 

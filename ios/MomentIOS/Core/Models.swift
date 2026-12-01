@@ -6,8 +6,14 @@ enum MomentConst {
     static let DELETED = "DELETED"
 
     static let VIS_PRIVATE = "private"
+    static let VIS_OWNERS = "owners"
     static let VIS_MEMBERS = "members"
     static let VIS_ALL = "all"
+
+    static let ROLE_SELF = "self"
+    static let ROLE_GUEST = "guest"
+    static let GUEST_ALL = "all"
+    static let GUEST_SELECTED = "selected"
 
     static let DEV_ACTIVE = "ACTIVE"
     static let DEV_REMOVED = "REMOVED"
@@ -99,7 +105,7 @@ struct EntryItem: Identifiable, Equatable {
     var accuracy: Float = 0
     var schemaVersion: Int = 2
 
-    var visibility: String = MomentConst.VIS_PRIVATE
+    var visibility: String = MomentConst.VIS_OWNERS
     var sharedTo: String = ""
     var rev: Int64 = 0
     var lastOpAt: Int64 = 0
@@ -143,8 +149,22 @@ struct EntryItem: Identifiable, Equatable {
         return result
     }
 
-    func visibleTo(_ targetDeviceId: String) -> Bool {
+    func visibleToDevice(_ target: DeviceItem?, targetDeviceId: String) -> Bool {
+        guard let t = target else { return true }
+        if t.isOwnerDevice { return true }
+        if !targetDeviceId.isEmpty && targetDeviceId == deviceId { return true }
         if visibility == MomentConst.VIS_ALL { return true }
+        if t.guestPerm == MomentConst.GUEST_ALL && visibility != MomentConst.VIS_PRIVATE { return true }
+        if visibility == MomentConst.VIS_MEMBERS {
+            if sharedTo.isEmpty { return false }
+            let items = sharedTo.split(separator: ",").map(String.init)
+            return items.contains(targetDeviceId)
+        }
+        return false
+    }
+
+    func visibleTo(_ targetDeviceId: String) -> Bool {
+        if visibility == MomentConst.VIS_ALL || visibility == MomentConst.VIS_OWNERS { return true }
         if visibility == MomentConst.VIS_MEMBERS {
             if sharedTo.isEmpty { return false }
             let items = sharedTo.split(separator: ",").map(String.init)
@@ -155,8 +175,7 @@ struct EntryItem: Identifiable, Equatable {
 
     func canEdit(myDeviceId: String, isAuthorDevice: Bool) -> Bool {
         if isAuthorDevice { return true }
-        if !visibleTo(myDeviceId) { return false }
-        if editAll && visibility == MomentConst.VIS_ALL { return true }
+        if editAll && (visibility == MomentConst.VIS_ALL || visibility == MomentConst.VIS_OWNERS) { return true }
         if editableTo.isEmpty { return false }
         let items = editableTo.split(separator: ",").map(String.init)
         return items.contains(myDeviceId)
@@ -184,6 +203,12 @@ struct DeviceItem: Identifiable, Equatable {
     var isAdmin: Int = 0
     var avatar: String = ""
     var profileRev: Int64 = 0
+    var role: String = MomentConst.ROLE_SELF
+    var guestPerm: String = MomentConst.GUEST_SELECTED
+
+    var isOwnerDevice: Bool {
+        role != MomentConst.ROLE_GUEST
+    }
 }
 
 struct DeliveryItem: Identifiable, Equatable {
@@ -222,7 +247,7 @@ struct DraftItem {
     var accuracy: Float = 0
     var address: String? = nil
     var locationAt: Int64 = 0
-    var visibility: String = MomentConst.VIS_PRIVATE
+    var visibility: String = MomentConst.VIS_OWNERS
     var sharedTo: String = ""
     var editableTo: String = ""
     var editAll: Bool = false
@@ -423,6 +448,25 @@ enum MomentPayload {
         return e
     }
 
+    static func notebookDict(_ n: NotebookItem) -> [String: Any] {
+        [
+            "id": n.id,
+            "name": n.name,
+            "created_at": n.createdAt,
+            "deleted": n.deleted
+        ]
+    }
+
+    static func parseNotebook(_ d: [String: Any]) -> NotebookItem? {
+        guard let id = d["id"] as? String, !id.isEmpty else { return nil }
+        return NotebookItem(
+            id: id,
+            name: (d["name"] as? String) ?? "随手记",
+            createdAt: d["created_at"] != nil ? int64Val(d["created_at"]) : nowMs(),
+            deleted: intVal(d["deleted"])
+        )
+    }
+
     static func deviceDict(_ d: DeviceItem) -> [String: Any] {
         [
             "id": d.id,
@@ -435,7 +479,9 @@ enum MomentPayload {
             "last_seen": d.lastSeen,
             "is_admin": d.isAdmin,
             "avatar": d.avatar,
-            "profile_rev": d.profileRev
+            "profile_rev": d.profileRev,
+            "role": d.role,
+            "guest_perm": d.guestPerm
         ]
     }
 
@@ -453,6 +499,10 @@ enum MomentPayload {
         dev.isAdmin = intVal(d["is_admin"])
         dev.avatar = (d["avatar"] as? String) ?? ""
         dev.profileRev = int64Val(d["profile_rev"])
+        let rawRole = (d["role"] as? String) ?? MomentConst.ROLE_SELF
+        dev.role = rawRole.isEmpty ? MomentConst.ROLE_SELF : rawRole
+        let rawGp = (d["guest_perm"] as? String) ?? MomentConst.GUEST_SELECTED
+        dev.guestPerm = rawGp.isEmpty ? MomentConst.GUEST_SELECTED : rawGp
         return dev
     }
 

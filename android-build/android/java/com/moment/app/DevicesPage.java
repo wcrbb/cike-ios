@@ -88,10 +88,9 @@ public class DevicesPage extends LinearLayout {
 
         body.addView(Ui.space(getContext(), 14));
         TextView safe = Ui.label(getContext(),
-                "每台设备的头像和名字由本人在自己那台设备上设置，主手机也不能替别人改；"
-                        + "改完同一 WiFi 下其它设备刷新即可看到。\n"
-                        + "私密记录只留在本机，不会传给任何设备；被移出的设备看不到别人写的记录，"
-                        + "只保留它自己原创的内容。每个人的 PIN 都是各设备独立设置的。");
+                "· 本人设备：代表你自己的多台手机/平板，自动同步并查看全部历史与新发记录，均可修改和整理。\n"
+                        + "· 外人设备：主手机可设其查看权限为「全部可看」或「选择内容可看」，默认不可修改、不可删除。\n"
+                        + "· 移除与重加：移除某台设备绝不会清除它以前写过的任何记录；日后再次加回时，仍能看到允许它看的内容及它自己写的记录。");
         safe.setLineSpacing(Ui.dp(getContext(), 4), 1f);
         body.addView(safe);
 
@@ -153,26 +152,64 @@ public class DevicesPage extends LinearLayout {
         LinearLayout.LayoutParams nlp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
         nlp.weight = 1;
         top.addView(nm, nlp);
+
+        String roleBadge = removed ? "已移除"
+                : d.isOwnerDevice() ? "本人设备"
+                : (Models.GUEST_ALL.equals(d.guestPerm) ? "外人 · 全部可看" : "外人 · 选择可看");
+        TextView badge = Ui.tv(getContext(), roleBadge, 11,
+                removed ? Ui.MUTED : Ui.ACCENT, true);
+        badge.setBackground(Ui.round(removed ? Ui.BG : Ui.ACCENT_SOFT, 8, getContext()));
+        badge.setPadding(Ui.dp(getContext(), 8), Ui.dp(getContext(), 3),
+                Ui.dp(getContext(), 8), Ui.dp(getContext(), 3));
+        top.addView(badge);
         c.addView(top);
+
+        String roleDesc = d.isOwnerDevice()
+                ? "本人设备（自动同步全部历史与新内容 · 可修改记录）"
+                : (Models.GUEST_ALL.equals(d.guestPerm)
+                        ? "外人设备 · 全部可看（不可删 · 单独授权才可改）"
+                        : "外人设备 · 选择内容可看（不可删 · 单独授权才可改）");
+        TextView rd = Ui.tv(getContext(), roleDesc, 12, Ui.ACCENT, false);
+        rd.setPadding(0, Ui.dp(getContext(), 5), 0, Ui.dp(getContext(), 2));
+        c.addView(rd);
+
         c.addView(Ui.label(getContext(),
                 (d.model == null ? "" : d.model + "  ·  ")
                         + "加入 " + Fmt.full(d.joinedAt)));
         c.addView(Ui.label(getContext(),
                 "指纹 " + (d.fingerprint == null ? "—" : d.fingerprint)
-                        + "  ·  " + (removed ? "已移除"
+                        + "  ·  " + (removed ? "已停止后续同步（历史记录保留）"
                         : "最后在线 " + (d.lastSeen <= 0 ? "—" : Fmt.full(d.lastSeen)))));
 
-        if (h.prefs.isAdmin() && !self && !removed) {
-            TextView rm = Ui.button(getContext(), "移除这台设备", Ui.DANGER, 0xFFFFFFFF, 9);
-            rm.setTextSize(12);
-            LinearLayout.LayoutParams rp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+        if (h.prefs.isAdmin() && !self) {
+            LinearLayout btns = Ui.row(getContext());
+            LinearLayout.LayoutParams blp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
-            rp.topMargin = Ui.dp(getContext(), 9);
-            rm.setLayoutParams(rp);
-            rm.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { askRemove(d); }
+            blp.topMargin = Ui.dp(getContext(), 10);
+            btns.setLayoutParams(blp);
+
+            TextView editRole = Ui.button(getContext(),
+                    removed ? "重新加回 / 设权限" : "设置身份与权限",
+                    Ui.ACCENT_SOFT, Ui.ACCENT, 9);
+            editRole.setTextSize(12);
+            editRole.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { roleDialog(d); }
             });
-            c.addView(rm);
+            btns.addView(editRole);
+
+            if (!removed) {
+                TextView rm = Ui.button(getContext(), "移除设备", Ui.DANGER, 0xFFFFFFFF, 9);
+                rm.setTextSize(12);
+                LinearLayout.LayoutParams rp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                rp.leftMargin = Ui.dp(getContext(), 10);
+                rm.setLayoutParams(rp);
+                rm.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) { askRemove(d); }
+                });
+                btns.addView(rm);
+            }
+            c.addView(btns);
         }
         return c;
     }
@@ -396,17 +433,40 @@ public class DevicesPage extends LinearLayout {
 
     // ---------- 移除设备 ----------
 
+    private void roleDialog(final Models.Device d) {
+        final boolean wasRemoved = Models.DEV_REMOVED.equals(d.status);
+        CharSequence[] items = new CharSequence[]{
+                (wasRemoved ? "恢复并设为：" : "设为：") + "本人设备（看全部历史与新内容 · 可改）",
+                (wasRemoved ? "恢复并设为：" : "设为：") + "外人设备 · 选择内容可看（默认不可改）",
+                (wasRemoved ? "恢复并设为：" : "设为：") + "外人设备 · 全部可看（默认不可改）"
+        };
+        Dlg.list(getContext(), "设备身份与权限 · " + d.name, items, new Dlg.OnPick() {
+            @Override public void onPick(int which) {
+                if (which == 0) {
+                    h.updateDeviceRoleAndStatus(d, Models.DEV_ACTIVE, Models.ROLE_SELF, Models.GUEST_ALL);
+                    h.toast("已将「" + d.name + "」设为本人设备");
+                } else if (which == 1) {
+                    h.updateDeviceRoleAndStatus(d, Models.DEV_ACTIVE, Models.ROLE_GUEST, Models.GUEST_SELECTED);
+                    h.toast("已将「" + d.name + "」设为外人（选择内容可看）");
+                } else if (which == 2) {
+                    h.updateDeviceRoleAndStatus(d, Models.DEV_ACTIVE, Models.ROLE_GUEST, Models.GUEST_ALL);
+                    h.toast("已将「" + d.name + "」设为外人（全部可看）");
+                }
+                h.goDevices();
+            }
+        });
+    }
+
     private void askRemove(final Models.Device d) {
         new AlertDialog.Builder(getContext())
                 .setTitle("移除「" + d.name + "」？")
-                .setMessage("移除后这台设备不再收到任何新内容，别人写的记录也会从它本机清掉，"
-                        + "只保留它自己原创的。群里所有设备会立刻轮换密钥，旧密钥解不开之后的流量。\n\n"
-                        + "它以前授权出去的内容仍留在别人设备上；勾选「一并收回」可全部清掉。")
+                .setMessage("移除后这台设备将停止接收任何后续新内容，但「" + d.name + "」之前写过的所有记录都会完整保留在群内和本机，绝不会随移除而消失。\n\n"
+                        + "如果以后再次把这台设备加回来，它仍然可以看到之前允许它看的内容以及它自己写过的记录。")
                 .setNegativeButton("取消", null)
-                .setPositiveButton("移除", new android.content.DialogInterface.OnClickListener() {
+                .setPositiveButton("确认移除", new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface x, int w) {
                         h.removeDevice(d.id);
-                        h.toast("已移除「" + d.name + "」并轮换密钥");
+                        h.toast("已移除「" + d.name + "」· 历史记录完整保留");
                         h.goDevices();
                     }
                 }).show();
@@ -429,32 +489,81 @@ public class DevicesPage extends LinearLayout {
     }
 
     private void showPendingConfirm() {
-        new AlertDialog.Builder(getContext())
-                .setTitle("有设备请求加入")
-                .setMessage("设备：" + Sync.get().pendingName() + "\n\n"
-                        + "本机核对码：" + Sync.get().lastSas()
-                        + "\n\n请确认对方设备上显示的是同一串 6 位数字。"
-                        + "不一致就点拒绝，可能有人在中间冒充。")
-                .setNegativeButton("拒绝", new android.content.DialogInterface.OnClickListener() {
-                    @Override public void onClick(android.content.DialogInterface d, int w) {
-                        Sync.get().confirmPair(false);
-                        h.toast("已拒绝这次添加");
+        final AlertDialog[] holder = new AlertDialog[1];
+        LinearLayout body = Dlg.box(getContext());
+        TextView info = Ui.tv(getContext(),
+                "请求设备：" + Sync.get().pendingName()
+                        + "\n本机核对码：" + Sync.get().lastSas()
+                        + "\n\n核对两边 6 位数字一致后，请选择这台设备的身份：",
+                14, Ui.INK, false);
+        info.setLineSpacing(Ui.dp(getContext(), 3), 1f);
+        info.setPadding(Ui.dp(getContext(), 4), Ui.dp(getContext(), 4),
+                Ui.dp(getContext(), 4), Ui.dp(getContext(), 10));
+        body.addView(info);
+
+        body.addView(Dlg.item(getContext(), "✓  添加为「本人设备」（推荐）",
+                "你自己的手机或平板：自动同步全部历史与新发记录，可直接修改记录",
+                true, new Runnable() {
+                    @Override public void run() {
+                        if (holder[0] != null) holder[0].dismiss();
+                        Sync.get().confirmPair(true, Models.ROLE_SELF, Models.GUEST_ALL);
+                        h.toast("已添加为本人设备 · 正在同步全部记录与名册");
                         startPolling();
+                        tick.postDelayed(new Runnable() {
+                            @Override public void run() { fillRoster(); }
+                        }, 1500);
                     }
-                })
-                .setPositiveButton("确认添加", new android.content.DialogInterface.OnClickListener() {
-                    @Override public void onClick(android.content.DialogInterface d, int w) {
-                        Sync.get().confirmPair(true);
-                        h.toast("已添加，正在下发同一个高德 Key 与设备名册");
+                }));
+
+        body.addView(Dlg.item(getContext(), "✓  添加为「外人设备 · 选择内容可看」",
+                "只看你单条勾选允许它看的记录；禁删，默认不可改（单独授权才可改）",
+                false, new Runnable() {
+                    @Override public void run() {
+                        if (holder[0] != null) holder[0].dismiss();
+                        Sync.get().confirmPair(true, Models.ROLE_GUEST, Models.GUEST_SELECTED);
+                        h.toast("已添加为外人设备（选择内容可看）");
                         startPolling();
+                        tick.postDelayed(new Runnable() {
+                            @Override public void run() { fillRoster(); }
+                        }, 1500);
                     }
-                })
-                .setOnCancelListener(new android.content.DialogInterface.OnCancelListener() {
-                    @Override public void onCancel(android.content.DialogInterface d) {
-                        Sync.get().confirmPair(false);
+                }));
+
+        body.addView(Dlg.item(getContext(), "✓  添加为「外人设备 · 全部可看」",
+                "可看除私密外的全部记录；禁删，默认不可改（单独授权才可改）",
+                false, new Runnable() {
+                    @Override public void run() {
+                        if (holder[0] != null) holder[0].dismiss();
+                        Sync.get().confirmPair(true, Models.ROLE_GUEST, Models.GUEST_ALL);
+                        h.toast("已添加为外人设备（全部可看）");
                         startPolling();
+                        tick.postDelayed(new Runnable() {
+                            @Override public void run() { fillRoster(); }
+                        }, 1500);
                     }
-                }).show();
+                }));
+
+        LinearLayout bar = Ui.row(getContext());
+        bar.addView(Dlg.action(getContext(), "拒绝这次添加", false, 1f, new Runnable() {
+            @Override public void run() {
+                if (holder[0] != null) holder[0].dismiss();
+                Sync.get().confirmPair(false);
+                h.toast("已拒绝这次添加");
+                startPolling();
+            }
+        }));
+        LinearLayout.LayoutParams bp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        bp.topMargin = Ui.dp(getContext(), 8);
+        body.addView(bar, bp);
+
+        holder[0] = Dlg.show(getContext(), "有设备请求加入", body);
+        holder[0].setOnCancelListener(new android.content.DialogInterface.OnCancelListener() {
+            @Override public void onCancel(android.content.DialogInterface d) {
+                Sync.get().confirmPair(false);
+                startPolling();
+            }
+        });
     }
 
     private void stopPolling() {

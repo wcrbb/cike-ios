@@ -54,7 +54,12 @@ final class AppViewModel: ObservableObject {
         notebooks = db.notebooks()
         entries = db.entries(notebookId: prefs.notebookId)
         pinnedMap = db.pinnedMap()
-        devices = db.devices(activeOnly: true)
+        devices = db.devices(activeOnly: false)
+    }
+
+    var isMyDeviceOwner: Bool {
+        guard let me = db.device(prefs.deviceId) else { return true }
+        return me.isOwnerDevice
     }
 
     func navigate(_ target: AppRoute) {
@@ -211,7 +216,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func canEditEntry(_ e: EntryItem) -> Bool {
-        e.canEdit(myDeviceId: prefs.deviceId, isAuthorDevice: e.origin == 0)
+        e.canEdit(myDeviceId: prefs.deviceId, isAuthorDevice: e.origin == 0 || isMyDeviceOwner)
     }
 
     func saveEdit(entryId: String, draft: DraftItem) {
@@ -220,9 +225,10 @@ final class AppViewModel: ObservableObject {
             return
         }
         let isAuthor = (e.origin == 0)
+        let canActAsOwner = isAuthor || isMyDeviceOwner
         let me = prefs.deviceId
-        guard e.canEdit(myDeviceId: me, isAuthorDevice: isAuthor) else {
-            showToast("这条已经不允许你修改了")
+        guard e.canEdit(myDeviceId: me, isAuthorDevice: canActAsOwner) else {
+            showToast("没有修改权限 · 需主手机或作者授权后才能修改")
             return
         }
 
@@ -269,8 +275,8 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - 可见性与修改权限（收回仅自己可看时自动收回修改权限）
     func applyVisibility(entry: EntryItem, visibility: String, sharedTo: String) {
-        guard entry.origin == 0 else {
-            showToast("这条来自其它设备 · 只有查看权限")
+        guard entry.origin == 0 || isMyDeviceOwner else {
+            showToast("只有本人设备可设置查看与修改权限")
             return
         }
         if visibility == MomentConst.VIS_PRIVATE {
@@ -281,7 +287,18 @@ final class AppViewModel: ObservableObject {
             reloadAll()
             sync.kick(manual: true)
             BackupManager.triggerExternalMirrorIfEnabled()
-            showToast("已收回，仅自己可见（修改权限已一并收回）")
+            showToast("已设为仅本人私密（外人一律不可看）")
+            return
+        }
+        if visibility == MomentConst.VIS_OWNERS {
+            db.setVisibility(entry.id, visibility: MomentConst.VIS_OWNERS, sharedTo: "")
+            if let fresh = db.entry(entry.id) {
+                sync.queueForAllRecipients(fresh)
+            }
+            reloadAll()
+            sync.kick(manual: true)
+            BackupManager.triggerExternalMirrorIfEnabled()
+            showToast("已设为本人设备可看")
             return
         }
         if visibility == MomentConst.VIS_ALL {
@@ -292,7 +309,7 @@ final class AppViewModel: ObservableObject {
             reloadAll()
             sync.kick(manual: true)
             BackupManager.triggerExternalMirrorIfEnabled()
-            showToast("已共享给全部设备")
+            showToast("已共享给所有人全部可看")
             return
         }
 
@@ -326,8 +343,8 @@ final class AppViewModel: ObservableObject {
     }
 
     func setEditPermission(entry: EntryItem, editableTo: String, editAll: Bool) {
-        guard entry.origin == 0 else {
-            showToast("只有作者能设置修改权限")
+        guard entry.origin == 0 || isMyDeviceOwner else {
+            showToast("只有本人设备能设置修改权限")
             return
         }
         db.setEditPermission(entry.id, editableTo: editableTo, editAll: editAll)
@@ -347,8 +364,8 @@ final class AppViewModel: ObservableObject {
     }
 
     func moveToTrash(_ e: EntryItem) {
-        guard e.origin == 0 else {
-            showToast("这条来自其它设备 · 只有查看权限")
+        guard e.origin == 0 || isMyDeviceOwner else {
+            showToast("外人设备只有查看权限，不能删除记录")
             return
         }
         db.setState(e.id, state: MomentConst.DELETED, publishedAt: MomentPayload.nowMs())
@@ -374,9 +391,10 @@ final class AppViewModel: ObservableObject {
     }
 
     func batchTrashSelected() {
+        let ownerDev = isMyDeviceOwner
         var moved = 0
         for id in selectedIds {
-            if let e = db.entry(id), e.origin == 0 {
+            if let e = db.entry(id), (e.origin == 0 || ownerDev) {
                 db.setState(id, state: MomentConst.DELETED, publishedAt: MomentPayload.nowMs())
                 sync.emitPurgeEntry(id)
                 moved += 1
@@ -387,19 +405,20 @@ final class AppViewModel: ObservableObject {
         reloadAll()
         sync.kick(manual: true)
         BackupManager.triggerExternalMirrorIfEnabled()
-        showToast(moved > 0 ? "已把 \(moved) 条移到暂弃箱" : "选中的都是别人的只读记录，不能删除")
+        showToast(moved > 0 ? "已把 \(moved) 条移到暂弃箱" : "外人设备不能删除他人记录")
     }
 
     func restoreFromTrash(_ e: EntryItem) {
-        guard e.origin == 0 else { return }
+        guard e.origin == 0 || isMyDeviceOwner else { return }
         db.setState(e.id, state: MomentConst.FINAL, publishedAt: MomentPayload.nowMs())
         reloadAll()
+        sync.kick(manual: true)
         BackupManager.triggerExternalMirrorIfEnabled()
         showToast("已恢复，回到原来的时间位置")
     }
 
     func purgeEntryForever(_ e: EntryItem) {
-        guard e.origin == 0 else { return }
+        guard e.origin == 0 || isMyDeviceOwner else { return }
         db.hardDelete(e.id)
         store.deleteUnusedFiles(e, db: db)
         reloadAll()
@@ -436,20 +455,22 @@ final class AppViewModel: ObservableObject {
     }
 
     func takeOverAdmin(inputCode: String) -> Bool {
-        let trimmed = inputCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = inputCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !trimmed.isEmpty else { return false }
-        if !prefs.adminTransferHash.isEmpty && MomentCrypto.sha256Hex(trimmed) != prefs.adminTransferHash {
+        let hash = MomentCrypto.sha256Hex(trimmed)
+        let ok = !prefs.adminTransferHash.isEmpty ? (hash == prefs.adminTransferHash) : (trimmed == prefs.transferCode)
+        if !ok {
             showToast("恢复码不正确")
             return false
         }
-        let newCode = MomentPrefs.randomDigits(8)
         prefs.adminId = prefs.deviceId
-        prefs.transferCode = newCode
+        prefs.transferCode = trimmed
+        prefs.adminTransferHash = hash
         let ep = prefs.bumpEpoch()
         sync.ensureSelfInRoster()
         sync.emitEvent(kind: MomentConst.EV_CONFIG, payload: [
             "admin": prefs.deviceId,
-            "transfer_hash": MomentCrypto.sha256Hex(newCode),
+            "transfer_hash": hash,
             "epoch": ep
         ])
         sync.kick(manual: true)
@@ -465,6 +486,18 @@ final class AppViewModel: ObservableObject {
         sync.emitEvent(kind: MomentConst.EV_REKEY, payload: ["epoch": ep])
         sync.kick(manual: true)
         reloadAll()
-        showToast("已移除设备并轮换密钥")
+        showToast("已移除设备 · 历史记录完整保留")
+    }
+
+    func updateDeviceRoleAndStatus(_ d: DeviceItem, status: String, role: String, guestPerm: String) {
+        var updated = d
+        updated.status = status
+        updated.role = role
+        updated.guestPerm = guestPerm
+        db.putDevice(updated)
+        db.setCfg("push_\(d.id)", "0")
+        _ = prefs.bumpEpoch()
+        sync.kick(manual: true)
+        reloadAll()
     }
 }

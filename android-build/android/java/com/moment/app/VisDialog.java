@@ -39,7 +39,17 @@ public final class VisDialog {
         final AlertDialog[] holder = new AlertDialog[1];
         LinearLayout body = Dlg.box(c);
 
-        body.addView(Dlg.item(c, "仅自己可看", "不传给任何设备",
+        body.addView(Dlg.item(c, "本人设备可看（默认）",
+                "自动同步到你自己的所有手机与平板；外人需「全部可看」权限才可见",
+                Models.VIS_OWNERS.equals(curVis), new Runnable() {
+                    @Override public void run() {
+                        done(holder);
+                        cb.onPick(Models.VIS_OWNERS, "");
+                    }
+                }));
+
+        body.addView(Dlg.item(c, "仅本人私密",
+                "只在本人设备间保留，任何外人设备一律不可看",
                 Models.VIS_PRIVATE.equals(curVis), new Runnable() {
                     @Override public void run() {
                         done(holder);
@@ -47,7 +57,8 @@ public final class VisDialog {
                     }
                 }));
 
-        body.addView(Dlg.item(c, "指定给谁看", "从设备名册里勾选，一人一台设备",
+        body.addView(Dlg.item(c, "指定外人设备可看",
+                "本人设备照常可见，并从名册勾选允许查看的外人设备",
                 Models.VIS_MEMBERS.equals(curVis), new Runnable() {
                     @Override public void run() {
                         done(holder);
@@ -55,7 +66,8 @@ public final class VisDialog {
                     }
                 }));
 
-        body.addView(Dlg.item(c, "全部可看", "群内所有设备",
+        body.addView(Dlg.item(c, "所有人全部可看",
+                "本人设备与群内所有外人设备均可看",
                 Models.VIS_ALL.equals(curVis), new Runnable() {
                     @Override public void run() {
                         done(holder);

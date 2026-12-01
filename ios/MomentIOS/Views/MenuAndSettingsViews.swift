@@ -208,6 +208,7 @@ struct MenuNotebooksView: View {
                                     if vm.prefs.notebookId == nb.id {
                                         vm.prefs.notebookId = MomentConst.DEFAULT_NOTEBOOK
                                     }
+                                    vm.sync.kick(manual: true)
                                     vm.reloadAll()
                                 }
                             }
@@ -230,6 +231,7 @@ struct MenuNotebooksView: View {
                 let nb = NotebookItem(id: UUID().uuidString.lowercased(), name: s, createdAt: MomentPayload.nowMs())
                 vm.db.addNotebook(nb)
                 vm.prefs.notebookId = nb.id
+                vm.sync.kick(manual: true)
                 vm.goTimelineReset()
             }
         }
@@ -241,6 +243,7 @@ struct MenuNotebooksView: View {
                     let s = renameInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !s.isEmpty {
                         vm.db.renameNotebook(nb.id, s)
+                        vm.sync.kick(manual: true)
                         vm.reloadAll()
                     }
                 }
@@ -501,11 +504,13 @@ struct SettingsHomeView: View {
     var body: some View {
         SubPageScaffold(title: "设置", palette: palette, onBack: { vm.goBack() }) {
             VStack(spacing: 0) {
-                subRow("设备管理", "主手机、添加设备、加入群、设备明细") { vm.navigate(.subDevices) }
+                subRow("设备管理", "主手机、本人/外人设备权限、加入群、设备明细") { vm.navigate(.subDevices) }
                 Divider().padding(.leading, 15)
                 subRow("高德地点服务", vm.prefs.hasAmapKey ? "已配置 Key" : "填写 API Key 解析村镇地名") { vm.navigate(.subAmap) }
                 Divider().padding(.leading, 15)
-                subRow("设备同步", vm.prefs.autoSync ? "自动同步已开启（\(vm.prefs.syncIntervalSec) 秒）" : "仅手动同步") { vm.navigate(.subSync) }
+                subRow("设备同步", vm.prefs.relayEnabled && !vm.prefs.relayUrl.isEmpty
+                       ? "局域网 + NAS/服务器同步已开启"
+                       : (vm.prefs.autoSync ? "局域网自动同步已开启（\(vm.prefs.syncIntervalSec) 秒）· 可配 NAS" : "仅手动同步 · 可配 NAS")) { vm.navigate(.subSync) }
                 Divider().padding(.leading, 15)
                 subRow("外观", MomentTheme.palette(vm.prefs.themeIndex).name) { vm.navigate(.subAppearance) }
                 Divider().padding(.leading, 15)
@@ -550,7 +555,7 @@ struct SettingsHomeView: View {
                         Text("版本与更新记录")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(palette.ink)
-                        Text("此刻 iOS v2.2（与安卓 v2.2 协议同步）")
+                        Text("此刻 iOS v2.3（与安卓 v2.3 协议同步）")
                             .font(.system(size: 12))
                             .foregroundColor(palette.muted)
                     }
@@ -598,6 +603,7 @@ struct DevicesSubView: View {
     @State private var manualIpText = ""
     @State private var showTakeOver = false
     @State private var takeOverInput = ""
+    @State private var pendingRemoveDevice: DeviceItem? = nil
 
     var palette: ThemePalette { vm.prefs.palette }
 
@@ -732,38 +738,100 @@ struct DevicesSubView: View {
                 .foregroundColor(palette.muted)
 
             ForEach(vm.devices) { d in
-                HStack(spacing: 12) {
-                    AvatarCircleView(base64: d.avatar, seed: d.id, label: d.name, size: 38)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(d.name + (d.id == vm.prefs.deviceId ? "（本机）" : ""))
-                                .font(.system(size: 15, weight: .bold))
-                                .foregroundColor(palette.ink)
-                            if d.id == vm.prefs.adminId {
-                                Text("主手机")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundColor(palette.accent)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(RoundedRectangle(cornerRadius: 6).fill(palette.soft))
+                let isSelf = (d.id == vm.prefs.deviceId)
+                let isRemoved = (d.status == MomentConst.DEV_REMOVED)
+                let badgeText = isRemoved ? "已移除"
+                    : d.isOwnerDevice ? "本人设备"
+                    : (d.guestPerm == MomentConst.GUEST_ALL ? "外人 · 全部可看" : "外人 · 选择可看")
+                let descText = d.isOwnerDevice
+                    ? "本人设备（自动同步全部历史与新内容 · 可修改记录）"
+                    : (d.guestPerm == MomentConst.GUEST_ALL
+                       ? "外人设备 · 全部可看（不可删 · 单独授权才可改）"
+                       : "外人设备 · 选择内容可看（不可删 · 单独授权才可改）")
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        AvatarCircleView(base64: d.avatar, seed: d.id, label: d.name, size: 38)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(d.name + (isSelf ? "（本机）" : ""))
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundColor(isRemoved ? palette.muted : palette.ink)
+                                if d.id == vm.prefs.adminId {
+                                    Text("主手机")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundColor(palette.accent)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(RoundedRectangle(cornerRadius: 6).fill(palette.soft))
+                                }
                             }
+                            Text("\(d.model)  ·  \(d.fingerprint)" + (isRemoved ? "  · 已停同步（历史记录保留）" : ""))
+                                .font(.system(size: 11))
+                                .foregroundColor(palette.muted)
                         }
-                        Text("\(d.model)  ·  \(d.fingerprint)")
-                            .font(.system(size: 11))
-                            .foregroundColor(palette.muted)
+                        Spacer()
+                        Text(badgeText)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(isRemoved ? palette.muted : palette.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(isRemoved ? palette.bg : palette.soft))
                     }
-                    Spacer()
-                    if vm.prefs.isAdmin && d.id != vm.prefs.deviceId {
-                        Button("移除") {
-                            vm.removeMemberDevice(d.id)
+
+                    Text(descText)
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.accent)
+
+                    if vm.prefs.isAdmin && !isSelf {
+                        HStack(spacing: 10) {
+                            Menu {
+                                Button((isRemoved ? "恢复并设为：" : "设为：") + "本人设备（看全部历史与新内容）") {
+                                    vm.updateDeviceRoleAndStatus(d, status: MomentConst.DEV_ACTIVE, role: MomentConst.ROLE_SELF, guestPerm: MomentConst.GUEST_ALL)
+                                    vm.showToast("已将「\(d.name)」设为本人设备")
+                                }
+                                Button((isRemoved ? "恢复并设为：" : "设为：") + "外人设备 · 选择内容可看") {
+                                    vm.updateDeviceRoleAndStatus(d, status: MomentConst.DEV_ACTIVE, role: MomentConst.ROLE_GUEST, guestPerm: MomentConst.GUEST_SELECTED)
+                                    vm.showToast("已将「\(d.name)」设为外人（选择内容可看）")
+                                }
+                                Button((isRemoved ? "恢复并设为：" : "设为：") + "外人设备 · 全部可看") {
+                                    vm.updateDeviceRoleAndStatus(d, status: MomentConst.DEV_ACTIVE, role: MomentConst.ROLE_GUEST, guestPerm: MomentConst.GUEST_ALL)
+                                    vm.showToast("已将「\(d.name)」设为外人（全部可看）")
+                                }
+                            } label: {
+                                Text(isRemoved ? "重新加回 / 设权限" : "设置身份与权限")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(palette.accent)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.soft))
+                            }
+
+                            if !isRemoved {
+                                Button {
+                                    pendingRemoveDevice = d
+                                } label: {
+                                    Text("移除设备")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(RoundedRectangle(cornerRadius: 8).fill(palette.danger))
+                                }
+                            }
+                            Spacer()
                         }
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(palette.danger)
+                        .padding(.top, 2)
                     }
                 }
                 .padding(14)
                 .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
             }
+
+            Text("· 本人设备：自动同步并查看全部历史与新发记录，三四台设备拿起任意一台随时记、全员对齐。\n· 外人设备：可设「全部可看」或「选择内容可看」，禁删，默认不可改。\n· 移除设备后，该设备写过的所有历史记录完整保留，绝不清除；日后再次加回仍可查看允许的内容及它自己写过的记录。")
+                .font(.system(size: 12))
+                .foregroundColor(palette.muted)
+                .lineSpacing(3)
         }
         .onAppear {
             manualIpText = vm.prefs.manualIp
@@ -811,9 +879,22 @@ struct DevicesSubView: View {
             }
         }
         .alert("接管主手机", isPresented: $showTakeOver) {
-            TextField("输入 8 位管理员转移恢复码", text: $takeOverInput)
+            TextField("输入管理员转移恢复码", text: $takeOverInput)
             Button("取消", role: .cancel) {}
             Button("确认接管") { _ = vm.takeOverAdmin(inputCode: takeOverInput) }
+        }
+        .alert("移除设备？", isPresented: Binding(get: { pendingRemoveDevice != nil }, set: { if !$0 { pendingRemoveDevice = nil } })) {
+            Button("取消", role: .cancel) { pendingRemoveDevice = nil }
+            Button("确认移除", role: .destructive) {
+                if let dev = pendingRemoveDevice {
+                    vm.removeMemberDevice(dev.id)
+                }
+                pendingRemoveDevice = nil
+            }
+        } message: {
+            if let dev = pendingRemoveDevice {
+                Text("移除后「\(dev.name)」将停止接收后续新内容，但它之前写过的所有记录都会完整保留在群内与本机，绝不会随移除而消失。日后若再次加回，仍能看到允许它看的内容及它自己写的记录。")
+            }
         }
     }
 }
@@ -915,6 +996,9 @@ struct SyncSubView: View {
     @ObservedObject var vm: AppViewModel
     @ObservedObject var sync = SyncEngine.shared
     @State private var customSec = ""
+    @State private var relayUrlInput = ""
+    @State private var relayTokenInput = ""
+    @State private var relayTestMsg = ""
 
     var palette: ThemePalette { vm.prefs.palette }
 
@@ -990,8 +1074,119 @@ struct SyncSubView: View {
             }
             .padding(14)
             .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+
+            // NAS / 云端服务器同步接口
+            VStack(alignment: .leading, spacing: 11) {
+                Text("NAS / 云端服务器（可选）")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(palette.ink)
+
+                Toggle("启用 NAS / 服务器同步", isOn: Binding(
+                    get: { vm.prefs.relayEnabled },
+                    set: { val in
+                        let cleanUrl = relayUrlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if val && cleanUrl.isEmpty {
+                            vm.showToast("请先填写 NAS 或服务器地址")
+                            return
+                        }
+                        vm.prefs.relayUrl = cleanUrl
+                        vm.prefs.relayToken = relayTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        vm.prefs.relayEnabled = val
+                        if val { sync.now() }
+                        vm.showToast(val ? "NAS / 服务器同步已开启" : "NAS / 服务器同步已关闭")
+                    }
+                ))
+                .tint(palette.accent)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("服务器地址（NAS 局域网 IP:端口 或 云端域名）")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(palette.muted)
+                    TextField("例如 192.168.1.88:47833 或 https://nas.example.com", text: $relayUrlInput)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .keyboardType(.URL)
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 9).fill(palette.bg))
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("访问口令（可选，若服务端未设口令则留空）")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(palette.muted)
+                    TextField("留空表示无口令", text: $relayTokenInput)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 9).fill(palette.bg))
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        let u = relayUrlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let t = relayTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        vm.prefs.relayUrl = u
+                        vm.prefs.relayToken = t
+                        if u.isEmpty {
+                            vm.prefs.relayEnabled = false
+                            vm.showToast("已清空服务器地址")
+                        } else {
+                            vm.showToast("服务器配置已保存")
+                            if vm.prefs.relayEnabled { sync.now() }
+                        }
+                    } label: {
+                        Text("保存配置")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(palette.accent))
+                    }
+
+                    Button {
+                        let u = relayUrlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let t = relayTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        vm.prefs.relayUrl = u
+                        vm.prefs.relayToken = t
+                        guard !u.isEmpty else {
+                            relayTestMsg = "请先填写 NAS 或服务器地址"
+                            return
+                        }
+                        relayTestMsg = "正在连接测试…"
+                        RelayClient.testConnection(rawUrl: u, token: t) { ok, msg in
+                            relayTestMsg = msg
+                            vm.showToast(msg)
+                            if ok && vm.prefs.relayEnabled { sync.now() }
+                        }
+                    } label: {
+                        Text("测试连接")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(palette.accent)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(palette.soft))
+                    }
+                }
+
+                if !relayTestMsg.isEmpty {
+                    Text(relayTestMsg)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(palette.accent)
+                }
+
+                Text("说明：填入家用 NAS 或云服务器接口后，即便多台手机不同时亮屏或不在同一 WiFi，也能通过服务器自动中转对齐全部设备名册、本子与记录。未开启时默认走纯局域网同步。")
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.muted)
+                    .lineSpacing(3)
+            }
+            .padding(14)
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
         }
-        .onAppear { customSec = "\(vm.prefs.syncIntervalSec)" }
+        .onAppear {
+            customSec = "\(vm.prefs.syncIntervalSec)"
+            relayUrlInput = vm.prefs.relayUrl
+            relayTokenInput = vm.prefs.relayToken
+        }
     }
 }
 
@@ -1316,7 +1511,15 @@ struct AboutView: View {
     var palette: ThemePalette { vm.prefs.palette }
 
     private let history: [(String, String, [String])] = [
-        ("2026-12-01", "iOS 原生版首发 · 原稿永久保留与修改历史对齐", [
+        ("2026-12-01 13:50", "本人多机全量同步 · 外人分级权限 · 修改头像留痕 · NAS 接口", [
+            "新增设备身份分类：「本人设备」自动同步并查看全部历史与新发记录，三四台手机/平板拿起任意一台随时记、全员实时对齐",
+            "保留「外人设备」分级权限：添加或管理设备时可设为「外人 · 全部可看」或「外人 · 选择内容可看」，默认不可删不可改，单独授权才可改",
+            "移除与重加规则升级：移除设备绝不清除该设备写过的任何历史记录；再次加回后自动恢复查看允许的内容与它自己写过的记录",
+            "修改记录展示升级：上方永久保留原版，下方修改块完整展示修改那台手机的「圆形头像 + 昵称 + 修改时间」及修改内容",
+            "根治局域网设备明细不同步与时灵时不灵：升级单连接双向互推互拉 + 多跳全量接力同步（含设备名册、本子、记录）+ 历史 IP 自动记忆",
+            "设置 → 设备同步新增「NAS / 云端服务器」接口：支持手动填写 NAS 或云服务器地址与口令、一键测速及跨网段中转同步"
+        ]),
+        ("2026-12-01 11:00", "iOS 原生版首发 · 原稿永久保留与修改历史对齐", [
             "纯 Swift + SwiftUI + SQLite 原生实现，与安卓 v2.2 数据库及加密协议 100% 互通",
             "同 WiFi 局域网自动发现（UDP 47831）与端到端加密同步（TCP 47832 + ECDH + AES-256-GCM）",
             "修改已发布记录不再覆盖原内容：原稿与原附件永久锁死在卡片上方，下方直接展示最新一次修改，点开可看完整修改历史过程",
@@ -1329,10 +1532,10 @@ struct AboutView: View {
     var body: some View {
         SubPageScaffold(title: "版本与更新记录", palette: palette, onBack: { vm.goBack() }) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("此刻  v2.2 (iOS Native)")
+                Text("此刻  v2.3 (iOS Native)")
                     .font(.system(size: 22, weight: .bold))
                     .foregroundColor(palette.accent)
-                Text("内部版本 10 · 2026-12-01 构建")
+                Text("内部版本 11 · 2026-12-01 构建")
                     .font(.system(size: 12))
                     .foregroundColor(palette.muted)
                 Text("无需账号 · 无需服务器 · 数据只在这台设备和你授权的群里")

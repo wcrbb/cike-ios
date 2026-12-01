@@ -181,14 +181,17 @@ struct VisibilityPermSheet: View {
         NavigationView {
             ScrollView {
                 VStack(spacing: 10) {
-                    optionRow(title: "仅自己可看", subtitle: "不传给任何设备", selected: currentVis == MomentConst.VIS_PRIVATE) {
+                    optionRow(title: "本人设备可看（默认）", subtitle: "自动同步到你自己的所有手机与平板；外人需「全部可看」权限才可见", selected: currentVis == MomentConst.VIS_OWNERS) {
+                        selectVis(MomentConst.VIS_OWNERS, shared: "")
+                    }
+                    optionRow(title: "仅本人私密", subtitle: "只在本人设备间保留，任何外人设备一律不可看", selected: currentVis == MomentConst.VIS_PRIVATE) {
                         selectVis(MomentConst.VIS_PRIVATE, shared: "")
                     }
-                    optionRow(title: "指定给谁看", subtitle: "从设备名册里勾选，一人一台设备", selected: currentVis == MomentConst.VIS_MEMBERS) {
+                    optionRow(title: "指定外人设备可看", subtitle: "本人设备照常可见，并从名册勾选允许查看的外人设备", selected: currentVis == MomentConst.VIS_MEMBERS) {
                         pickedMembers = Set(currentShared.split(separator: ",").map(String.init))
                         showMemberPicker = true
                     }
-                    optionRow(title: "全部可看", subtitle: "群内所有设备", selected: currentVis == MomentConst.VIS_ALL) {
+                    optionRow(title: "所有人全部可看", subtitle: "本人设备与群内所有外人设备均可看", selected: currentVis == MomentConst.VIS_ALL) {
                         selectVis(MomentConst.VIS_ALL, shared: "")
                     }
 
@@ -248,13 +251,13 @@ struct VisibilityPermSheet: View {
 
     private var editPermSummary: String {
         if isPostPublish, let e = entry, let fresh = vm.db.entry(e.id) {
-            if fresh.editAll { return "群内所有设备都可修改 · 点一下可收回" }
+            if fresh.editAll { return "所有设备均可修改 · 点一下可收回外人修改权" }
             let n = fresh.editableTo.split(separator: ",").filter { !$0.isEmpty }.count
-            return n > 0 ? "已授权 \(n) 台设备可修改" : "默认锁死 · 点这里给谁开"
+            return n > 0 ? "本人设备 + 已授权 \(n) 台外人可改" : "本人设备均可改 · 外人默认不可改"
         } else {
-            if draftEditAll { return "群内所有设备都可修改" }
+            if draftEditAll { return "所有设备均可修改" }
             let n = draftEditableTo.split(separator: ",").filter { !$0.isEmpty }.count
-            return n > 0 ? "已授权 \(n) 台设备可修改" : "默认锁死 · 点这里给谁开"
+            return n > 0 ? "本人设备 + 已授权 \(n) 台外人可改" : "本人设备均可改 · 外人默认不可改"
         }
     }
 
@@ -385,9 +388,9 @@ struct EditPermissionSheet: View {
 
     var isVisAll: Bool {
         if isPostPublish, let e = entry, let fresh = vm.db.entry(e.id) {
-            return fresh.visibility == MomentConst.VIS_ALL
+            return fresh.visibility == MomentConst.VIS_ALL || fresh.visibility == MomentConst.VIS_OWNERS
         }
-        return draftVis == MomentConst.VIS_ALL
+        return draftVis == MomentConst.VIS_ALL || draftVis == MomentConst.VIS_OWNERS
     }
 
     var body: some View {
@@ -526,8 +529,12 @@ struct RevisionHistorySheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if !fresh.revisions.isEmpty {
-                        let authorName = fresh.origin == 0 ? "自己" : vm.deviceName(fresh.deviceId)
+                        let origId = fresh.origin == 0 ? vm.prefs.deviceId : fresh.deviceId
+                        let origBase = vm.deviceName(origId)
+                        let authorName = (origId == vm.prefs.deviceId) ? "\(origBase)（本机）" : origBase
                         versionCard(
+                            whoId: origId,
+                            whoLabel: origBase,
                             title: "最初原稿 · \(authorName) · \(MomentFmt.full(fresh.createdAt))",
                             richText: fresh.text,
                             atts: fresh.atts,
@@ -540,8 +547,11 @@ struct RevisionHistorySheet: View {
 
                         ForEach(Array(fresh.revisions.enumerated()), id: \.element.id) { idx, rev in
                             let isLatest = (idx == fresh.revisions.count - 1)
-                            let whoName = (rev.who == vm.prefs.deviceId) ? "自己" : vm.deviceName(rev.who)
+                            let revBase = vm.deviceName(rev.who)
+                            let whoName = (rev.who == vm.prefs.deviceId) ? "\(revBase)（本机）" : revBase
                             versionCard(
+                                whoId: rev.who,
+                                whoLabel: revBase,
                                 title: "✎ 第 \(idx + 1) 次修改\(isLatest ? "（当前最新）" : "") · \(whoName) · \(MomentFmt.full(rev.at))",
                                 richText: rev.text,
                                 atts: rev.atts,
@@ -572,11 +582,14 @@ struct RevisionHistorySheet: View {
         }
     }
 
-    private func versionCard(title: String, richText: String, atts: [AttItem], place: String, lat: Double?, lon: Double?, highlight: Bool, owner: EntryItem) -> some View {
+    private func versionCard(whoId: String, whoLabel: String, title: String, richText: String, atts: [AttItem], place: String, lat: Double?, lon: Double?, highlight: Bool, owner: EntryItem) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.system(size: 12, weight: .bold))
-                .foregroundColor(highlight ? palette.accent : palette.muted)
+            HStack(spacing: 7) {
+                AvatarCircleView(base64: vm.deviceAvatar(whoId), seed: whoId, label: whoLabel, size: 22)
+                Text(title)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(highlight ? palette.accent : palette.muted)
+            }
 
             if !RichText.strip(richText).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Text(RichText.attributedString(richText, palette: palette, fontSize: 15))

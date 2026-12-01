@@ -91,7 +91,9 @@ final class MomentDB {
             last_seen INTEGER,
             is_admin INTEGER NOT NULL DEFAULT 0,
             avatar TEXT NOT NULL DEFAULT '',
-            profile_rev INTEGER NOT NULL DEFAULT 0
+            profile_rev INTEGER NOT NULL DEFAULT 0,
+            role TEXT NOT NULL DEFAULT 'self',
+            guest_perm TEXT NOT NULL DEFAULT 'selected'
         );
         CREATE TABLE IF NOT EXISTS sync_events (
             id TEXT PRIMARY KEY,
@@ -128,6 +130,9 @@ final class MomentDB {
         """)
         let now = MomentPayload.nowMs()
         exec("INSERT OR IGNORE INTO notebooks (id, name, created_at, deleted) VALUES ('\(MomentConst.DEFAULT_NOTEBOOK)', '随手记', \(now), 0);")
+        // v2.2 → v2.3 平滑升级迁移（老库若已有列 SQLite 会安全忽略）
+        exec("ALTER TABLE devices ADD COLUMN role TEXT NOT NULL DEFAULT 'self';")
+        exec("ALTER TABLE devices ADD COLUMN guest_perm TEXT NOT NULL DEFAULT 'selected';")
     }
 
     // MARK: - Helpers
@@ -205,6 +210,39 @@ final class MomentDB {
         }
         sqlite3_finalize(stmt)
         return list
+    }
+
+    func allNotebooks() -> [NotebookItem] {
+        lock.lock()
+        defer { lock.unlock() }
+        var list: [NotebookItem] = []
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT id, name, created_at, deleted FROM notebooks ORDER BY created_at ASC", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                list.append(NotebookItem(
+                    id: colString(stmt, 0),
+                    name: colString(stmt, 1),
+                    createdAt: sqlite3_column_int64(stmt, 2),
+                    deleted: Int(sqlite3_column_int(stmt, 3))
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+        return list
+    }
+
+    func mergeNotebook(_ n: NotebookItem) {
+        lock.lock()
+        defer { lock.unlock() }
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO notebooks (id, name, created_at, deleted) VALUES (?, ?, ?, ?)", -1, &stmt, nil) == SQLITE_OK {
+            bindText(stmt, 1, n.id)
+            bindText(stmt, 2, n.name)
+            sqlite3_bind_int64(stmt, 3, n.createdAt)
+            sqlite3_bind_int(stmt, 4, Int32(n.deleted))
+            sqlite3_step(stmt)
+        }
+        sqlite3_finalize(stmt)
     }
 
     func notebookName(_ id: String) -> String {
@@ -299,16 +337,24 @@ final class MomentDB {
         lock.lock()
         defer { lock.unlock() }
         if let local = entry(remote.id) {
-            if remote.rev < local.rev { return false }
-            if remote.rev == local.rev {
-                if remote.lastOpAt < local.lastOpAt { return false }
-                if remote.lastOpAt == local.lastOpAt && remote.deviceId <= local.deviceId { return false }
-            }
+            let rRevs = remote.revisions.count
+            let lRevs = local.revisions.count
+            let sameContent = (rRevs == lRevs)
+                && (remote.state == local.state)
+                && (remote.visibility == local.visibility)
+                && (remote.sharedTo == local.sharedTo)
+                && (remote.editableTo == local.editableTo)
+                && (remote.editAll == local.editAll)
+            if sameContent { return false }
+            if rRevs < lRevs { return false }
+            if rRevs == lRevs && remote.lastOpAt < local.lastOpAt { return false }
         }
+        var updated = remote
+        updated.rev = nextRev()
         exec("BEGIN TRANSACTION")
-        execDeleteAtts(remote.id)
-        upsertEntryRow(remote, replace: true)
-        for a in remote.atts { insertAttRow(entryId: remote.id, a) }
+        execDeleteAtts(updated.id)
+        upsertEntryRow(updated, replace: true)
+        for a in updated.atts { insertAttRow(entryId: updated.id, a) }
         exec("COMMIT")
         return true
     }
@@ -599,7 +645,7 @@ final class MomentDB {
         defer { lock.unlock() }
         var list: [EntryItem] = []
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT \(entrySelectCols) FROM entries WHERE state=? AND origin=0 ORDER BY published_at DESC, created_at DESC LIMIT 200", -1, &stmt, nil) == SQLITE_OK {
+        if sqlite3_prepare_v2(db, "SELECT \(entrySelectCols) FROM entries WHERE state=? ORDER BY published_at DESC, created_at DESC LIMIT 200", -1, &stmt, nil) == SQLITE_OK {
             bindText(stmt, 1, MomentConst.DELETED)
             while sqlite3_step(stmt) == SQLITE_ROW { list.append(fillEntry(stmt)) }
         }
@@ -613,7 +659,7 @@ final class MomentDB {
         defer { lock.unlock() }
         var stmt: OpaquePointer?
         var count = 0
-        if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM entries WHERE state=? AND origin=0", -1, &stmt, nil) == SQLITE_OK {
+        if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM entries WHERE state=?", -1, &stmt, nil) == SQLITE_OK {
             bindText(stmt, 1, MomentConst.DELETED)
             if sqlite3_step(stmt) == SQLITE_ROW { count = Int(sqlite3_column_int(stmt, 0)) }
         }
@@ -657,14 +703,7 @@ final class MomentDB {
     }
 
     func purgeSharedNotOwn(_ myDeviceId: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM entries WHERE origin=1 AND (device_id IS NULL OR device_id<>?)", -1, &stmt, nil) == SQLITE_OK {
-            bindText(stmt, 1, myDeviceId)
-            sqlite3_step(stmt)
-        }
-        sqlite3_finalize(stmt)
+        // v2.3 按用户定稿口径：设备被移除后，已有记录完整保留，绝不随移除清除
     }
 
     // MARK: - Pinning
@@ -746,20 +785,30 @@ final class MomentDB {
     func shareableFor(targetDeviceId: String, sinceRev: Int64, limit: Int = 300) -> [EntryItem] {
         lock.lock()
         defer { lock.unlock() }
+        let target = device(targetDeviceId)
+        let targetIsOwner = (target == nil || target!.isOwnerDevice)
         var out: [EntryItem] = []
+        var included = Set<String>()
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT \(entrySelectCols) FROM entries WHERE origin=0 AND state<>? AND rev>? ORDER BY rev ASC LIMIT \(limit)", -1, &stmt, nil) == SQLITE_OK {
+        if sqlite3_prepare_v2(db, "SELECT \(entrySelectCols) FROM entries WHERE state<>? AND rev>? ORDER BY rev ASC LIMIT \(limit)", -1, &stmt, nil) == SQLITE_OK {
             bindText(stmt, 1, MomentConst.PENDING)
             sqlite3_bind_int64(stmt, 2, sinceRev)
             while sqlite3_step(stmt) == SQLITE_ROW {
                 let e = fillEntry(stmt)
-                if e.visibleTo(targetDeviceId) { out.append(e) }
+                if targetIsOwner {
+                    out.append(e)
+                    included.insert(e.id)
+                } else if e.state != MomentConst.DELETED && e.visibleToDevice(target, targetDeviceId: targetDeviceId) {
+                    out.append(e)
+                    included.insert(e.id)
+                }
             }
         }
         sqlite3_finalize(stmt)
-        for id in pendingEdits() {
-            if let e = entry(id), e.origin == 1, e.state == MomentConst.FINAL, e.deviceId == targetDeviceId {
+        for id in pendingEdits() where !included.contains(id) {
+            if let e = entry(id), e.state == MomentConst.FINAL, (targetIsOwner || e.deviceId == targetDeviceId) {
                 out.append(e)
+                included.insert(id)
             }
         }
         for i in out.indices where out[i].atts.isEmpty {
@@ -771,13 +820,15 @@ final class MomentDB {
     func purgeIdsFor(targetDeviceId: String, sinceRev: Int64, limit: Int = 300) -> [String] {
         lock.lock()
         defer { lock.unlock() }
+        let target = device(targetDeviceId)
+        if target == nil || target!.isOwnerDevice { return [] }
         var out: [String] = []
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT \(entrySelectCols) FROM entries WHERE origin=0 AND rev>? ORDER BY rev ASC LIMIT \(limit)", -1, &stmt, nil) == SQLITE_OK {
+        if sqlite3_prepare_v2(db, "SELECT \(entrySelectCols) FROM entries WHERE rev>? ORDER BY rev ASC LIMIT \(limit)", -1, &stmt, nil) == SQLITE_OK {
             sqlite3_bind_int64(stmt, 1, sinceRev)
             while sqlite3_step(stmt) == SQLITE_ROW {
                 let e = fillEntry(stmt)
-                if !e.visibleTo(targetDeviceId) || e.state == MomentConst.DELETED || e.state == MomentConst.PENDING {
+                if !e.visibleToDevice(target, targetDeviceId: targetDeviceId) || e.state == MomentConst.DELETED || e.state == MomentConst.PENDING {
                     out.append(e.id)
                 }
             }
@@ -827,14 +878,16 @@ final class MomentDB {
     }
 
     // MARK: - Devices, Deliveries, Events, Envelopes
+    private let deviceSelectCols = "id, name, model, pub_key, fingerprint, status, joined_at, last_seen, is_admin, avatar, profile_rev, role, guest_perm"
+
     func devices(activeOnly: Bool) -> [DeviceItem] {
         lock.lock()
         defer { lock.unlock() }
         var list: [DeviceItem] = []
         var stmt: OpaquePointer?
         let sql = activeOnly
-            ? "SELECT id, name, model, pub_key, fingerprint, status, joined_at, last_seen, is_admin, avatar, profile_rev FROM devices WHERE status='ACTIVE' ORDER BY joined_at ASC"
-            : "SELECT id, name, model, pub_key, fingerprint, status, joined_at, last_seen, is_admin, avatar, profile_rev FROM devices ORDER BY joined_at ASC"
+            ? "SELECT \(deviceSelectCols) FROM devices WHERE status='ACTIVE' ORDER BY joined_at ASC"
+            : "SELECT \(deviceSelectCols) FROM devices ORDER BY joined_at ASC"
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW { list.append(fillDevice(stmt)) }
         }
@@ -847,7 +900,7 @@ final class MomentDB {
         defer { lock.unlock() }
         var stmt: OpaquePointer?
         var d: DeviceItem?
-        if sqlite3_prepare_v2(db, "SELECT id, name, model, pub_key, fingerprint, status, joined_at, last_seen, is_admin, avatar, profile_rev FROM devices WHERE id=? LIMIT 1", -1, &stmt, nil) == SQLITE_OK {
+        if sqlite3_prepare_v2(db, "SELECT \(deviceSelectCols) FROM devices WHERE id=? LIMIT 1", -1, &stmt, nil) == SQLITE_OK {
             bindText(stmt, 1, id)
             if sqlite3_step(stmt) == SQLITE_ROW { d = fillDevice(stmt) }
         }
@@ -856,7 +909,9 @@ final class MomentDB {
     }
 
     private func fillDevice(_ stmt: OpaquePointer?) -> DeviceItem {
-        DeviceItem(
+        let r = colString(stmt, 11)
+        let gp = colString(stmt, 12)
+        return DeviceItem(
             id: colString(stmt, 0),
             name: colString(stmt, 1),
             model: colString(stmt, 2),
@@ -867,7 +922,9 @@ final class MomentDB {
             lastSeen: sqlite3_column_int64(stmt, 7),
             isAdmin: Int(sqlite3_column_int(stmt, 8)),
             avatar: colString(stmt, 9),
-            profileRev: sqlite3_column_int64(stmt, 10)
+            profileRev: sqlite3_column_int64(stmt, 10),
+            role: r.isEmpty ? MomentConst.ROLE_SELF : r,
+            guestPerm: gp.isEmpty ? MomentConst.GUEST_SELECTED : gp
         )
     }
 
@@ -875,7 +932,7 @@ final class MomentDB {
         lock.lock()
         defer { lock.unlock() }
         var stmt: OpaquePointer?
-        let sql = "INSERT OR REPLACE INTO devices (id, name, model, pub_key, fingerprint, status, joined_at, last_seen, is_admin, avatar, profile_rev) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        let sql = "INSERT OR REPLACE INTO devices (id, name, model, pub_key, fingerprint, status, joined_at, last_seen, is_admin, avatar, profile_rev, role, guest_perm) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             bindText(stmt, 1, d.id)
             bindText(stmt, 2, d.name)
@@ -888,6 +945,8 @@ final class MomentDB {
             sqlite3_bind_int(stmt, 9, Int32(d.isAdmin))
             bindText(stmt, 10, d.avatar)
             sqlite3_bind_int64(stmt, 11, d.profileRev)
+            bindText(stmt, 12, d.role.isEmpty ? MomentConst.ROLE_SELF : d.role)
+            bindText(stmt, 13, d.guestPerm.isEmpty ? MomentConst.GUEST_SELECTED : d.guestPerm)
             sqlite3_step(stmt)
         }
         sqlite3_finalize(stmt)

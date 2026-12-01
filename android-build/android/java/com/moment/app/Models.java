@@ -11,10 +11,17 @@ public final class Models {
     public static final String FINAL = "FINAL";
     public static final String DELETED = "DELETED";
 
-    /** 可见性：仅自己 / 指定成员 / 群内全员。发布时定，之后只通过独立授权事件变更。 */
+    /** 可见性：仅单机私密 / 本人所有设备可见（默认） / 指定外人可见 / 群内全员。 */
     public static final String VIS_PRIVATE = "private";
+    public static final String VIS_OWNERS = "owners";
     public static final String VIS_MEMBERS = "members";
     public static final String VIS_ALL = "all";
+
+    /** 设备身份与外人默认查看范围 */
+    public static final String ROLE_SELF = "self";         // 本人设备：看全部历史与新内容，可改可管
+    public static final String ROLE_GUEST = "guest";       // 外人设备：受权限控制，默认不可改不可删
+    public static final String GUEST_ALL = "all";          // 外人权限：全部可看
+    public static final String GUEST_SELECTED = "selected";// 外人权限：仅选择内容可看
 
     /** 设备状态 */
     public static final String DEV_ACTIVE = "ACTIVE";
@@ -123,8 +130,8 @@ public final class Models {
         public float accuracy;
         public int schemaVersion = 2;
 
-        // ---- v2 同步与权限 ----
-        public String visibility = VIS_PRIVATE;
+        // ---- v2/v7 同步与权限（默认本人所有设备自动可见） ----
+        public String visibility = VIS_OWNERS;
         public String sharedTo = "";     // 逗号分隔的设备 ID；visibility=all 时忽略
         public long rev;                 // Lamport 逻辑时钟，跨设备合并用
         public long lastOpAt;            // 最后操作时刻；接收方以自己的接收时刻兜底时钟偏差
@@ -169,9 +176,23 @@ public final class Models {
             return !Double.isNaN(lat) && !Double.isNaN(lon);
         }
 
-        /** 目标设备是否有权看到这条。私密记录永远不离开本机。 */
-        public boolean visibleTo(String targetDeviceId) {
+        /** 按目标设备的身份（本人设备 vs 外人设备）判断是否可见。 */
+        public boolean visibleToDevice(Device target, String targetDeviceId) {
+            if (target == null || target.isOwnerDevice()) return true;
+            if (targetDeviceId != null && !targetDeviceId.isEmpty()
+                    && targetDeviceId.equals(deviceId)) return true;
             if (VIS_ALL.equals(visibility)) return true;
+            if (GUEST_ALL.equals(target.guestPerm) && !VIS_PRIVATE.equals(visibility)) return true;
+            if (VIS_MEMBERS.equals(visibility)) {
+                if (sharedTo == null || sharedTo.isEmpty()) return false;
+                return ("," + sharedTo + ",").contains("," + targetDeviceId + ",");
+            }
+            return false;
+        }
+
+        /** 兼容旧调用：无 Device 对象时按常规可见性判断。 */
+        public boolean visibleTo(String targetDeviceId) {
+            if (VIS_ALL.equals(visibility) || VIS_OWNERS.equals(visibility)) return true;
             if (VIS_MEMBERS.equals(visibility)) {
                 if (sharedTo == null || sharedTo.isEmpty()) return false;
                 String needle = "," + sharedTo + ",";
@@ -180,11 +201,10 @@ public final class Models {
             return false;
         }
 
-        /** 作者本机永远可改；其它设备必须「看得见」且被单独授权（或全员可改）。 */
-        public boolean canEdit(String myDeviceId, boolean isAuthorDevice) {
-            if (isAuthorDevice) return true;
-            if (!visibleTo(myDeviceId)) return false;
-            if (editAll && VIS_ALL.equals(visibility)) return true;
+        /** 本人所有设备永远可改；外人设备必须看得见且被单独授权（或全员可改）。 */
+        public boolean canEdit(String myDeviceId, boolean isAuthorOrOwnerDevice) {
+            if (isAuthorOrOwnerDevice) return true;
+            if (editAll && (VIS_ALL.equals(visibility) || VIS_OWNERS.equals(visibility))) return true;
             if (editableTo == null || editableTo.isEmpty()) return false;
             return ("," + editableTo + ",").contains("," + myDeviceId + ",");
         }
@@ -213,6 +233,13 @@ public final class Models {
         public String avatar = "";
         /** 资料版本：只有本人改自己这台才自增，用于挡住别人转发来的旧名册。 */
         public long profileRev = 0;
+        /** v7：设备身份（self=本人设备，guest=外人设备）与外人查看模式（all=全部可看，selected=选择内容可看）。 */
+        public String role = ROLE_SELF;
+        public String guestPerm = GUEST_SELECTED;
+
+        public boolean isOwnerDevice() {
+            return !ROLE_GUEST.equals(role);
+        }
     }
 
     /** 已送达：作者本机记录「哪台设备、几点收到过这条」。不同步给别的设备。 */
@@ -253,7 +280,7 @@ public final class Models {
         public float accuracy;
         public String address;
         public long locationAt;
-        public String visibility = VIS_PRIVATE;
+        public String visibility = VIS_OWNERS;
         public String sharedTo = "";
         public String editableTo = "";   // 发布前也能先指定「谁可以修改」
         public boolean editAll = false;

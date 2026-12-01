@@ -87,6 +87,8 @@ public final class Sync {
         String id, name, model, longPub;
         CountDownLatch latch = new CountDownLatch(1);
         volatile boolean approved;
+        volatile String role = Models.ROLE_SELF;
+        volatile String guestPerm = Models.GUEST_SELECTED;
     }
 
     public interface Listener { void changed(String state); }
@@ -277,6 +279,10 @@ public final class Sync {
                 p.port = o.optInt("port", TCP_PORT);
                 p.seenAt = System.currentTimeMillis();
             }
+            Prefs pf = new Prefs(app);
+            if (!pf.groupId().isEmpty() && pf.groupId().equals(o.optString("group", ""))) {
+                pf.rememberPeerIp(id, ip);
+            }
         } catch (Exception ignored) {}
     }
 
@@ -340,6 +346,7 @@ public final class Sync {
         String id, name, group, longPub, ephPub, salt, model, admin;
         long epoch;
         boolean paired;
+        boolean bidir;
         String type;
         String code;
     }
@@ -362,6 +369,7 @@ public final class Sync {
         h.salt = o.optString("salt", "");
         h.epoch = o.optLong("epoch", 1);
         h.paired = o.optBoolean("paired", false);
+        h.bidir = o.optBoolean("bidir", false);
         h.code = o.optString("code", "");
         return h;
     }
@@ -378,6 +386,7 @@ public final class Sync {
         o.put("admin", p.adminId());
         o.put("epoch", p.epoch());
         o.put("paired", p.paired() || p.isAdmin());
+        o.put("bidir", true);
         o.put("long", Crypto.encodeKey(Crypto.identity(app).getPublic()));
         o.put("eph", Crypto.encodeKey(eph.getPublic()));
         o.put("salt", Crypto.b64(salt));
@@ -493,6 +502,9 @@ public final class Sync {
             }
             db.touchDevice(first.id, System.currentTimeMillis());
             db.close();
+            if (sock.getInetAddress() != null) {
+                prefs.rememberPeerIp(first.id, sock.getInetAddress().getHostAddress());
+            }
 
             KeyPair eph = Crypto.ephemeral();
             byte[] saltB = Crypto.nonce(16);
@@ -515,15 +527,42 @@ public final class Sync {
             Db wdb = new Db(app);
             long wm = watermark(wdb, first.id);
             wdb.close();
-            // 对方报上自己已经有的媒体文件名，服务端跳过，不再每轮重传同一个视频
             pushTo(w, first.id, wm, req.optJSONArray("have"));
             JSONObject done = new JSONObject();
             done.put("t", Models.MSG_DONE);
             w.send(done);
-            // 只有完整发完才推进水位线，中途断线下次会重发，不会漏
             Db wdb2 = new Db(app);
             wdb2.setCfg("push_" + first.id, String.valueOf(wdb2.nextRev() - 1));
             wdb2.close();
+
+            // v2.3 双向互推：同一条 TCP 连接顺手把对方的新记录与名册拉过来，不再出现单向不同步
+            if (first.bidir && req.optBoolean("bidir", false)) {
+                JSONObject revPull = new JSONObject();
+                revPull.put("t", Models.MSG_PULL);
+                revPull.put("since", 0L);
+                revPull.put("have", haveMedia());
+                w.send(revPull);
+
+                boolean more = true;
+                boolean dirtyAny = false;
+                while (more) {
+                    JSONObject f = w.recv();
+                    String t = f.optString("t", "");
+                    if (Models.MSG_PUSH.equals(t)) {
+                        if (applyPush(f, first.id)) dirtyAny = true;
+                        prefs.lastSyncAt(System.currentTimeMillis());
+                    } else if (Models.MSG_MEDIA.equals(t)) {
+                        applyMedia(f);
+                        dirtyAny = true;
+                    } else if (Models.MSG_DONE.equals(t)) {
+                        more = false;
+                    }
+                }
+                prefs.lastSyncAt(System.currentTimeMillis());
+                if (dirtyAny) {
+                    state("已收到新内容 · " + Fmt.time(prefs.lastSyncAt()));
+                }
+            }
         } catch (Exception e) {
             // 以前这里静默吞掉，大文件传崩了用户只看到「上次同步时间」不动，无从查起
             Log.w("moment-sync", "这一轮推送没发完", e);
@@ -584,6 +623,7 @@ public final class Sync {
             }
             if ("kicked".equals(second.type)) { onKicked(); return; }
             if (!"hello".equals(second.type)) return;
+            prefs.rememberPeerIp(second.id, ip);
 
             byte[] saltB = Crypto.unb64(second.salt);
             if (saltB == null) return;
@@ -598,31 +638,54 @@ public final class Sync {
             w.in = in; w.out = out; w.key = key; w.peerId = second.id;
             JSONObject pull = new JSONObject();
             pull.put("t", Models.MSG_PULL);
-            // 水位线由服务端按「对端设备」维护：跨设备 Lamport 时钟不能直接当水位线，
-            // 否则本机从第三台收到更大的 rev 后，会漏掉对方之后写的新记录。
             pull.put("since", 0L);
-            pull.put("have", haveMedia());   // 我已有的附件，别再重传一遍
+            pull.put("bidir", true);
+            pull.put("have", haveMedia());
             w.send(pull);
 
             boolean more = true;
+            boolean dirtyAny = false;
             while (more) {
                 JSONObject f = w.recv();
                 String t = f.optString("t", "");
                 if (Models.MSG_PUSH.equals(t)) {
                     boolean dirty = applyPush(f, second.id);
-                    // 收到记录就算一次对齐：附件可以慢慢传，别让「上次同步时间」一直卡着不动
+                    if (dirty) dirtyAny = true;
                     prefs.lastSyncAt(System.currentTimeMillis());
                     state(dirty ? "已收到新内容 · 正在传附件…" : "对齐中 · 正在传附件…");
-                } else if (Models.MSG_MEDIA.equals(t)) applyMedia(f);
-                else if (Models.MSG_DONE.equals(t)) more = false;
+                } else if (Models.MSG_MEDIA.equals(t)) {
+                    applyMedia(f);
+                    dirtyAny = true;
+                } else if (Models.MSG_DONE.equals(t)) {
+                    more = false;
+                }
             }
+
+            // v2.3 双向互推：紧接着把本机持有的新记录、全量设备明细、本子反向推给对方
+            if (second.bidir) {
+                JSONObject revReq = w.recv();
+                if (Models.MSG_PULL.equals(revReq.optString("t"))) {
+                    Db rdb = new Db(app);
+                    long wm = watermark(rdb, second.id);
+                    rdb.close();
+                    pushTo(w, second.id, wm, revReq.optJSONArray("have"));
+                    JSONObject rDone = new JSONObject();
+                    rDone.put("t", Models.MSG_DONE);
+                    w.send(rDone);
+                    Db rdb2 = new Db(app);
+                    rdb2.setCfg("push_" + second.id, String.valueOf(rdb2.nextRev() - 1));
+                    rdb2.close();
+                }
+            }
+
             prefs.lastSyncAt(System.currentTimeMillis());
             Db d = new Db(app);
             long hi = d.nextRev() - 1;
             d.close();
             prefs.lastRevSent(hi);
             prefs.peerRev(second.id, hi);
-            state("已同步 · " + Fmt.time(prefs.lastSyncAt()));
+            state(dirtyAny ? "已收到新内容 · " + Fmt.time(prefs.lastSyncAt())
+                    : "已同步 · " + Fmt.time(prefs.lastSyncAt()));
         } catch (Exception e) {
             Log.w("moment-sync", "同步到 " + ip + " 失败", e);
             if (manual) state("没连上 " + ip + "（" + shortErr(e) + "）· 等它上线会自动补");
@@ -716,9 +779,14 @@ public final class Sync {
                 db.putDevice(self);
             }
             JSONArray roster = new JSONArray();
-            for (Models.Device d : db.devices(true)) roster.put(Payload.deviceJson(d));
+            for (Models.Device d : db.devices(false)) roster.put(Payload.deviceJson(d));
             cfg.put("roster", roster);
             push.put("config", cfg);
+
+            // v2.3：本子列表也随同步自动对齐，任意本人设备新建/重命名的本子全员可见
+            JSONArray nbs = new JSONArray();
+            for (Models.Notebook nb : db.allNotebooks()) nbs.put(Payload.notebookJson(nb));
+            push.put("notebooks", nbs);
 
             w.send(push);
 
@@ -818,9 +886,14 @@ public final class Sync {
 
     // ---------- 接收合并 ----------
 
+    private static boolean eqS(String a, String b) {
+        return (a == null ? "" : a).equals(b == null ? "" : b);
+    }
+
     private boolean applyPush(JSONObject f, String fromId) {
         Db db = new Db(app);
         Prefs prefs = new Prefs(app);
+        boolean changed = false;
         try {
             JSONObject cfg = f.optJSONObject("config");
             if (cfg != null) {
@@ -829,27 +902,59 @@ public final class Sync {
                     prefs.groupId(group);
                 }
                 String admin = cfg.optString("admin", "");
-                if (!admin.isEmpty() && !prefs.hasAdmin()) prefs.adminId(admin);
+                if (!admin.isEmpty() && (!prefs.hasAdmin() || fromId.equals(admin))) {
+                    prefs.adminId(admin);
+                }
                 long epoch = cfg.optLong("epoch", prefs.epoch());
                 if (epoch > prefs.epoch()) prefs.epoch(epoch);
-                // APIK：本机没填才接收首次下发，用户手填的优先
                 String key = cfg.optString("apikey", "");
                 if (!key.isEmpty() && !prefs.hasAmapKey()) prefs.amapKey(key);
                 String th = cfg.optString("transfer_hash", "");
                 if (!th.isEmpty()) prefs.adminTransferHash(th);
+                boolean fromAdmin = !prefs.adminId().isEmpty() && prefs.adminId().equals(fromId);
+
                 JSONArray roster = cfg.optJSONArray("roster");
                 if (roster != null) {
                     for (int i = 0; i < roster.length(); i++) {
                         Models.Device d = Payload.parseDevice(roster.optJSONObject(i));
-                        // 本机资料只以本机为准：别让对方手里较旧的名册把刚改的名字顶回去。
-                        // 名字与头像都实时查名册，所以对方一刷新就能看到我们改后的样子。
-                        if (d == null || d.id.equals(prefs.deviceId())) continue;
-                        // 第三台设备转发的名册可能还是旧的（比如它还没收到对方刚换的头像）：
-                        // 版本号更小的只更新在线时间，绝不覆盖别人的名字和头像。
-                        Models.Device old = db.device(d.id);
-                        if (old != null && old.profileRev > d.profileRev) {
-                            db.touchDevice(d.id, System.currentTimeMillis());
+                        if (d == null) continue;
+                        if (d.id.equals(prefs.deviceId())) {
+                            // 本机头像与名字永远以本机为准；但若主手机调整了本机的本人/外人身份或移除状态，立即同步
+                            Models.Device me = db.device(d.id);
+                            if (me != null && fromAdmin) {
+                                if (!eqS(me.role, d.role) || !eqS(me.guestPerm, d.guestPerm)
+                                        || !eqS(me.status, d.status)) {
+                                    me.role = d.role;
+                                    me.guestPerm = d.guestPerm;
+                                    me.status = d.status;
+                                    db.putDevice(me);
+                                    changed = true;
+                                    if (Models.DEV_REMOVED.equals(d.status)) onKicked();
+                                }
+                            }
                             continue;
+                        }
+                        Models.Device old = db.device(d.id);
+                        if (old == null
+                                || !eqS(old.name, d.name)
+                                || !eqS(old.avatar, d.avatar)
+                                || !eqS(old.status, d.status)
+                                || !eqS(old.role, d.role)
+                                || !eqS(old.guestPerm, d.guestPerm)
+                                || old.isAdmin != d.isAdmin) {
+                            changed = true;
+                        }
+                        if (old != null && old.profileRev > d.profileRev) {
+                            d.name = old.name;
+                            d.avatar = old.avatar;
+                            d.profileRev = old.profileRev;
+                        }
+                        // 非主手机转发的名册：若对方不是主手机，不覆盖已知的主手机移除/角色设定（除非本机还没这台设备）
+                        if (old != null && !fromAdmin && prefs.isAdmin()) {
+                            d.role = old.role;
+                            d.guestPerm = old.guestPerm;
+                            d.status = old.status;
+                            d.isAdmin = old.isAdmin;
                         }
                         db.putDevice(d);
                     }
@@ -857,58 +962,86 @@ public final class Sync {
                 prefs.paired(true);
             }
 
+            JSONArray nbs = f.optJSONArray("notebooks");
+            if (nbs != null) {
+                List<Models.Notebook> curBooks = db.allNotebooks();
+                for (int i = 0; i < nbs.length(); i++) {
+                    Models.Notebook nb = Payload.parseNotebook(nbs.optJSONObject(i));
+                    if (nb == null) continue;
+                    boolean foundSame = false;
+                    for (Models.Notebook x : curBooks) {
+                        if (nb.id.equals(x.id) && eqS(nb.name, x.name) && nb.deleted == x.deleted) {
+                            foundSame = true;
+                            break;
+                        }
+                    }
+                    if (!foundSame) changed = true;
+                    db.mergeNotebook(nb);
+                }
+            }
+
+            Models.Device senderDev = db.device(fromId);
+            boolean senderIsOwner = (senderDev == null || senderDev.isOwnerDevice());
+
             JSONArray ens = f.optJSONArray("entries");
             if (ens != null) {
                 for (int i = 0; i < ens.length(); i++) {
                     Models.Entry e = Payload.parseEntry(ens.optJSONObject(i));
                     if (e == null || Models.PENDING.equals(e.state)) continue;
                     Models.Entry local = db.entry(e.id);
-                    if (local != null && local.origin == 0) {
-                        // 别人对我原创记录的「修改回传」：只接受新增的修改版本与留痕，
-                        // 原稿正文/原稿附件/原稿位置、首次时间、作者、权限一律以本机为准，永不被覆盖。
-                        if (!local.canEdit(fromId, false)) continue;
-                        e.origin = 0;
+                    boolean isMine = prefs.deviceId().equals(e.deviceId);
+                    if (local != null) {
+                        // 不论谁发来，原稿正文/原稿附件/原稿位置与首次发布时间一律锁死不可篡改
+                        if (!local.canEdit(fromId, senderIsOwner)) continue;
+                        e.origin = isMine ? 0 : local.origin;
                         e.createdAt = local.createdAt;
                         e.publishedAt = local.publishedAt;
                         e.tzId = local.tzId;
                         e.notebookId = local.notebookId;
                         e.deviceId = local.deviceId;
-                        e.state = local.state;
                         e.text = local.text;
                         e.lat = local.lat;
                         e.lon = local.lon;
                         e.accuracy = local.accuracy;
-                        e.address = local.address;
+                        e.address = (local.address != null && !local.address.isEmpty())
+                                ? local.address : e.address;
                         e.locationAt = local.locationAt;
                         e.atts.clear();
                         e.atts.addAll(local.atts);
-                        e.visibility = local.visibility;
-                        e.sharedTo = local.sharedTo;
-                        e.editableTo = local.editableTo;
-                        e.editAll = local.editAll;
-                        // 重新分配本机 rev：保证大于已推给别人的水位线，
-                        // 作者收下这次修改后才能把新版本广播给其它有权限的设备。
-                        e.rev = db.nextRev();
-                        e.lastOpAt = System.currentTimeMillis();
+                        if (!senderIsOwner) {
+                            e.state = local.state;
+                            e.visibility = local.visibility;
+                            e.sharedTo = local.sharedTo;
+                            e.editableTo = local.editableTo;
+                            e.editAll = local.editAll;
+                        }
                     } else {
-                        e.origin = 1;   // 同步收到的共享记录：被踢/撤销时清掉的就是这些
+                        e.origin = isMine ? 0 : 1;
                     }
                     if (e.lastOpAt <= 0) e.lastOpAt = System.currentTimeMillis();
-                    db.mergeRemote(e);
+                    if (db.mergeRemote(e)) changed = true;
                 }
             }
             JSONArray evs = f.optJSONArray("events");
             if (evs != null) {
                 for (int i = 0; i < evs.length(); i++) {
                     applyEvent(Payload.parseEvent(evs.optJSONObject(i)), db, prefs);
+                    changed = true;
                 }
             }
-            // 权限兜底放在最后：哪怕这一轮刚把记录合并进来，只要作者已收回，就地删掉
-            JSONArray pg = f.optJSONArray("purge");
-            if (pg != null) {
-                for (int i = 0; i < pg.length(); i++) {
-                    String id = pg.optString(i, "");
-                    if (!id.isEmpty()) deleteSharedEntry(db, id);
+            // 权限兜底：仅外人设备在作者收回可见性时清理本地共享副本；本人设备全部保留
+            Models.Device myDev = db.device(prefs.deviceId());
+            boolean amOwner = (myDev == null || myDev.isOwnerDevice());
+            if (!amOwner) {
+                JSONArray pg = f.optJSONArray("purge");
+                if (pg != null) {
+                    for (int i = 0; i < pg.length(); i++) {
+                        String id = pg.optString(i, "");
+                        if (!id.isEmpty()) {
+                            deleteSharedEntry(db, id);
+                            changed = true;
+                        }
+                    }
                 }
             }
             JSONArray envs = f.optJSONArray("envelopes");
@@ -916,20 +1049,16 @@ public final class Sync {
                 for (int i = 0; i < envs.length(); i++) {
                     Models.Envelope e = Payload.parseEnvelope(envs.optJSONObject(i));
                     if (e == null) continue;
-                    if (prefs.deviceId().equals(e.toDevice)) openEnvelope(e, db);
-                    else db.putEnvelope(e);   // 本机解不开，只暂存
+                    if (prefs.deviceId().equals(e.toDevice)) {
+                        openEnvelope(e, db);
+                        changed = true;
+                    } else db.putEnvelope(e);
                 }
             }
             GeoTasks.retry(app);
-            JSONArray got = f.optJSONArray("entries");
-            JSONArray evt = f.optJSONArray("events");
-            JSONArray pur = f.optJSONArray("purge");
-            // 有内容变化就通知页面立刻重建：收回授权 / 删除后不该等到「转好几圈」才消失
-            return (got != null && got.length() > 0)
-                    || (evt != null && evt.length() > 0)
-                    || (pur != null && pur.length() > 0);
+            return changed;
         } catch (Exception ignored) {
-            return false;
+            return changed;
         } finally {
             db.close();
         }
@@ -1120,13 +1249,10 @@ public final class Sync {
 
     private void onKicked() {
         if (app == null) return;
-        Db db = new Db(app);
         Prefs prefs = new Prefs(app);
-        db.purgeSharedNotOwn(prefs.deviceId());
-        db.close();
         prefs.paired(false);
         prefs.adminId("");
-        state("已被移出这个群 · 只保留你自己写的记录");
+        state("已被移出同步组 · 已有记录完整保留，停止后续同步");
     }
 
     // ---------- 主手机：配对授权 ----------
@@ -1149,8 +1275,17 @@ public final class Sync {
     public String pendingName() { return pending == null ? "" : pending.name; }
 
     public void confirmPair(boolean ok) {
+        confirmPair(ok, Models.ROLE_SELF, Models.GUEST_SELECTED);
+    }
+
+    public void confirmPair(boolean ok, String role, String guestPerm) {
         PendingPair p = pending;
-        if (p != null) { p.approved = ok; p.latch.countDown(); }
+        if (p != null) {
+            p.approved = ok;
+            p.role = (role == null || role.isEmpty()) ? Models.ROLE_SELF : role;
+            p.guestPerm = (guestPerm == null || guestPerm.isEmpty()) ? Models.GUEST_SELECTED : guestPerm;
+            p.latch.countDown();
+        }
     }
 
     public void cancelPair() {
@@ -1205,18 +1340,22 @@ public final class Sync {
             writeHello(out, eph, saltB, "hello", null);
 
             Db db = new Db(app);
-            Prefs prefs = new Prefs(app);
-            Models.Device d = new Models.Device();
+            Models.Device old = db.device(first.id);
+            Models.Device d = old != null ? old : new Models.Device();
             d.id = first.id;
             d.name = first.name;
             d.model = first.model;
             d.pubKey = first.longPub;
             d.fingerprint = Crypto.fingerprint(peerLong);
             d.status = Models.DEV_ACTIVE;
-            d.joinedAt = System.currentTimeMillis();
+            if (d.joinedAt <= 0) d.joinedAt = System.currentTimeMillis();
             d.lastSeen = System.currentTimeMillis();
             d.isAdmin = 0;
+            d.role = pp.role;
+            d.guestPerm = pp.guestPerm;
             db.putDevice(d);
+            // 重新加回的设备重置水位线，立即补齐允许它看的全部历史内容及它自己写过的记录
+            db.setCfg("push_" + first.id, "0");
             db.close();
             pairCode = null;
 
@@ -1229,8 +1368,11 @@ public final class Sync {
                 JSONObject done = new JSONObject();
                 done.put("t", Models.MSG_DONE);
                 w.send(done);
+                Db wdb2 = new Db(app);
+                wdb2.setCfg("push_" + first.id, String.valueOf(wdb2.nextRev() - 1));
+                wdb2.close();
             }
-            state("已添加「" + first.name + "」");
+            state("已收到新内容 · 已添加「" + first.name + "」");
         } catch (Exception ignored) {
         } finally {
             pending = null;
@@ -1296,9 +1438,11 @@ public final class Sync {
                         else if (Models.MSG_MEDIA.equals(t)) applyMedia(f);
                         else if (Models.MSG_DONE.equals(t)) more = false;
                     }
+                    new Prefs(app).rememberPeerIp(second.id, ip);
                     new Prefs(app).paired(true);
-                    state("已加入群 · 记得核对码 " + lastSas);
+                    state("已收到新内容 · 已加入群（核对码 " + lastSas + "）");
                     postCb(cb, "OK|" + lastSas);
+                    kick(false);
                 } catch (Exception e) {
                     postCb(cb, "配对没连上：" + e.getMessage());
                 } finally {
@@ -1327,22 +1471,23 @@ public final class Sync {
     // ---------- 触发：自动为主，手动只兜底 ----------
 
     /** 网络恢复 / 打开 App / 前台服务周期 都调这里；不依赖用户点按钮。 */
-    public void kick(boolean manual) {
+    public void kick(final boolean manual) {
         if (app == null) return;
-        ensureAlive();   // 后台被冻结过就把发现 / 监听链路重建，不用杀掉 App 重进
+        ensureAlive();
         if (syncing) {
-            // 上一轮还没跑完；超过 40 秒视为卡死，才允许再发起一轮
             if (System.currentTimeMillis() - lastRound < 40_000) {
                 if (manual) state("正在同步…");
                 return;
             }
             syncing = false;
         }
-        if (!onWifi(app)) {
-            state("未连接 WiFi · 连上同一 WiFi 会自动同步");
+        final Prefs prefs = new Prefs(app);
+        final boolean hasRelay = prefs.relayEnabled() && !prefs.relayUrl().trim().isEmpty();
+        final boolean wifi = onWifi(app);
+        if (!wifi && !hasRelay) {
+            state("未连接 WiFi · 连上同一 WiFi 或启用 NAS 服务器即可自动同步");
             return;
         }
-        // 自动轮次的节流只留 1 秒：设置里允许把间隔调到 5 秒，8 秒节流会把它挡掉。
         if (System.currentTimeMillis() - lastRound < (manual ? 0 : 1000)) return;
         lastRound = System.currentTimeMillis();
         syncing = true;
@@ -1350,18 +1495,43 @@ public final class Sync {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    List<String> ips = liveIps();
-                    if (ips.isEmpty()) {
-                        // 刚从后台被唤醒时，广播往往还没到：主动喊一声，最多等 2 秒再收一次。
-                        // 旧实现这一刻直接放弃，所以只能「杀后台重进」才碰得上。
-                        beacon();
-                        for (int i = 0; i < 4 && ips.isEmpty(); i++) {
-                            try { Thread.sleep(500); } catch (InterruptedException e) { break; }
-                            ips = liveIps();
+                    boolean relayOk = false;
+                    boolean relayDirty = false;
+                    if (hasRelay) {
+                        try {
+                            relayDirty = RelaySync.syncOnce(app);
+                            relayOk = true;
+                            if (relayDirty) {
+                                state("已收到新内容 · NAS/服务器已同步 " + Fmt.time(prefs.lastSyncAt()));
+                            }
+                        } catch (Exception e) {
+                            Log.w("moment-sync", "NAS/服务器同步失败", e);
+                            if (manual && !wifi) {
+                                state("连不上服务器（" + shortErr(e) + "）");
+                            }
                         }
                     }
-                    for (String ip : ips) client(ip, TCP_PORT, manual);
-                    if (ips.isEmpty()) state("等对方上线 · 同一 WiFi 即可自动同步");
+                    if (wifi) {
+                        List<String> ips = liveIps();
+                        if (ips.isEmpty()) {
+                            beacon();
+                            for (int i = 0; i < 4 && ips.isEmpty(); i++) {
+                                try { Thread.sleep(500); } catch (InterruptedException e) { break; }
+                                ips = liveIps();
+                            }
+                        }
+                        for (String ip : ips) client(ip, TCP_PORT, manual && !relayOk);
+                        if (ips.isEmpty()) {
+                            if (relayOk) {
+                                state((relayDirty ? "已收到新内容 · " : "已通过服务器同步 · ")
+                                        + Fmt.time(prefs.lastSyncAt()));
+                            } else {
+                                state("等对方上线 · 同一 WiFi 即可自动同步");
+                            }
+                        }
+                    } else if (relayOk && !relayDirty) {
+                        state("已通过服务器同步 · " + Fmt.time(prefs.lastSyncAt()));
+                    }
                 } finally {
                     syncing = false;
                 }
@@ -1369,7 +1539,7 @@ public final class Sync {
         }, "moment-kick").start();
     }
 
-    /** 60 秒内见过的设备都算在线：后台冻结回来时 20 秒窗口太短，会把刚发现的 IP 判成过期。 */
+    /** 优先用实时广播发现的在线设备，其次兜底尝试历史成功连过的设备 IP（防路由器拦截 UDP 广播）。 */
     private List<String> liveIps() {
         List<String> ips = new ArrayList<>();
         synchronized (peers) {
@@ -1378,8 +1548,12 @@ public final class Sync {
                         && !ips.contains(p.ip)) ips.add(p.ip);
             }
         }
-        String manualIp = new Prefs(app).manualIp();
+        Prefs pf = new Prefs(app);
+        String manualIp = pf.manualIp();
         if (!manualIp.isEmpty() && !ips.contains(manualIp)) ips.add(manualIp);
+        for (String hip : pf.knownPeerIps()) {
+            if (hip != null && !hip.isEmpty() && !ips.contains(hip)) ips.add(hip);
+        }
         return ips;
     }
 

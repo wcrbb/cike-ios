@@ -188,6 +188,7 @@ public class NotebooksPage extends LinearLayout {
                         n.deleted = 0;
                         h.db.addNotebook(n);
                         h.prefs.notebook(n.id);
+                        Sync.get().kick(true);
                         h.goTimeline();
                     }
                 }).show();
@@ -218,7 +219,10 @@ public class NotebooksPage extends LinearLayout {
                 .setPositiveButton("保存", new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface d, int w) {
                         String s = et.getText().toString().trim();
-                        if (!s.isEmpty()) h.db.renameNotebook(n.id, s);
+                        if (!s.isEmpty()) {
+                            h.db.renameNotebook(n.id, s);
+                            Sync.get().kick(true);
+                        }
                         h.goNotebooks();
                     }
                 }).show();
@@ -234,6 +238,7 @@ public class NotebooksPage extends LinearLayout {
                         h.db.deleteNotebook(n.id);
                         if (n.id.equals(h.prefs.notebook()))
                             h.prefs.notebook(Db.DEFAULT_NOTEBOOK);
+                        Sync.get().kick(true);
                         h.goNotebooks();
                     }
                 }).show();

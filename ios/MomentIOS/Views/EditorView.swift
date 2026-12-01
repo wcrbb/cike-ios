@@ -409,18 +409,19 @@ struct EditorView: View {
     }
 
     private var draftVisibilityLabel: String {
-        if draft.visibility == MomentConst.VIS_ALL { return "全部可看" }
+        if draft.visibility == MomentConst.VIS_ALL { return "所有人可看" }
+        if draft.visibility == MomentConst.VIS_PRIVATE { return "仅本人私密" }
         if draft.visibility == MomentConst.VIS_MEMBERS {
             let n = draft.sharedTo.split(separator: ",").filter { !$0.isEmpty }.count
             return "指定 \(n) 台设备"
         }
-        return "仅自己可看"
+        return "本人设备可看（默认）"
     }
 
     private var draftEditLabel: String {
         if draft.editAll { return "全群可改" }
         let n = draft.editableTo.split(separator: ",").filter { !$0.isEmpty }.count
-        return n > 0 ? "已授权 \(n) 台" : "默认锁死"
+        return n > 0 ? "本人设备 + \(n) 台外人" : "本人设备均可改"
     }
 
     // MARK: - 12 色富文本格式条
@@ -862,7 +863,7 @@ struct EditorView: View {
             draft.locationAt = MomentPayload.int64Val(o["location_at"])
             draft.address = o["address"] as? String
         }
-        draft.visibility = (o["visibility"] as? String) ?? MomentConst.VIS_PRIVATE
+        draft.visibility = (o["visibility"] as? String) ?? MomentConst.VIS_OWNERS
         draft.sharedTo = (o["shared_to"] as? String) ?? ""
         draft.editableTo = (o["editable_to"] as? String) ?? ""
         draft.editAll = (o["edit_all"] as? Bool) ?? false

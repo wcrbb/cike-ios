@@ -209,10 +209,8 @@ public class TimelinePage extends FrameLayout {
      *  改为长按整条卡片弹出大按钮菜单，不依赖任何手势方向判断。 */
     private View wrapCard(final Models.Entry e, final boolean pinned) {
         View card = card(e, pinned);
-        final boolean mine = e.origin == 0;
+        final boolean canManage = (e.origin == 0) || h.isMyDeviceOwner();
         if (h.selectMode) {
-            // 选择模式：不用长按组件，整张卡片盖一层透明点击层统一勾选，
-            // 卡片里的共享 / 图片 / 语音不会被误点，也不会触发长按菜单。
             FrameLayout box = new FrameLayout(getContext());
             FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -228,7 +226,7 @@ public class TimelinePage extends FrameLayout {
             return box;
         }
         return new LongPressCard(getContext(), card, new Runnable() {
-            @Override public void run() { showEntryMenu(e, pinned, mine); }
+            @Override public void run() { showEntryMenu(e, pinned, canManage); }
         });
     }
 
@@ -329,15 +327,16 @@ public class TimelinePage extends FrameLayout {
 
     private void confirmBatchDelete() {
         final java.util.ArrayList<String> ids = new java.util.ArrayList<>();
+        boolean ownerDev = h.isMyDeviceOwner();
         int skipped = 0;
         for (String id : h.selectedIds) {
             Models.Entry e = h.db.entry(id);
             if (e == null) continue;
-            if (e.origin != 0) { skipped++; continue; }
+            if (e.origin != 0 && !ownerDev) { skipped++; continue; }
             ids.add(id);
         }
         if (ids.isEmpty()) {
-            h.toast("选中的都是别人发布的只读记录，不能删除");
+            h.toast("外人设备不能删除他人发布的记录");
             return;
         }
         final int skip = skipped;
@@ -642,10 +641,11 @@ public class TimelinePage extends FrameLayout {
         clp.setMargins(0, 0, 0, Ui.dp(getContext(), 10));
         c.setLayoutParams(clp);
 
-        final boolean mine = e.origin == 0;
+        final boolean mine = e.origin == 0 || h.prefs.deviceId().equals(e.deviceId);
+        final boolean canManage = mine || h.isMyDeviceOwner();
         final String authorId = mine ? h.prefs.deviceId()
                 : (e.deviceId == null ? "" : e.deviceId);
-        final String who = mine ? "自己" : h.deviceName(authorId);
+        final String who = mine ? h.prefs.deviceName() + "（本机）" : h.deviceName(authorId);
 
         LinearLayout head = Ui.row(getContext());
         head.setGravity(Gravity.CENTER_VERTICAL);
@@ -656,7 +656,7 @@ public class TimelinePage extends FrameLayout {
             mark.setPadding(0, 0, Ui.dp(getContext(), 8), 0);
             head.addView(mark);
         }
-        head.addView(avatarView(authorId, who, mine),
+        head.addView(avatarView(authorId, h.deviceName(authorId), mine),
                 Ui.lp(Ui.dp(getContext(), 28), Ui.dp(getContext(), 28)));
         TextView by = Ui.tv(getContext(),
                 "  " + who + " · 发布于 " + Fmt.time(e.createdAt), 13, Ui.INK, true);
@@ -665,10 +665,8 @@ public class TimelinePage extends FrameLayout {
         LinearLayout.LayoutParams byLp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
         byLp.weight = 1;
         head.addView(by, byLp);
-        // 作者本机一眼看清这条给了谁，不用逐条点开权限确认；改完权限会立刻重画这个标签
-        if (mine) {
-            final boolean priv = !Models.VIS_ALL.equals(e.visibility)
-                    && !Models.VIS_MEMBERS.equals(e.visibility);
+        if (canManage) {
+            final boolean priv = Models.VIS_PRIVATE.equals(e.visibility);
             TextView tag = Ui.tv(getContext(), visibilityTag(e), 10,
                     priv ? Ui.MUTED : Ui.ACCENT, true);
             tag.setBackground(Ui.round(priv ? Ui.BG : Ui.ACCENT_SOFT, 8, getContext()));
@@ -730,11 +728,24 @@ public class TimelinePage extends FrameLayout {
             rlp.topMargin = Ui.dp(getContext(), 10);
             revBox.setLayoutParams(rlp);
 
-            String revWho = h.prefs.deviceId().equals(latest.who) ? "自己" : h.deviceName(latest.who);
+            final String revWhoId = latest.who == null ? "" : latest.who;
+            final boolean revMine = h.prefs.deviceId().equals(revWhoId);
+            final String revBaseName = h.deviceName(revWhoId);
+            final String revWho = revMine ? revBaseName + "（本机）" : revBaseName;
+
+            LinearLayout revHead = Ui.row(getContext());
+            revHead.setGravity(Gravity.CENTER_VERTICAL);
+            revHead.addView(avatarView(revWhoId, revBaseName, revMine),
+                    Ui.lp(Ui.dp(getContext(), 24), Ui.dp(getContext(), 24)));
             TextView rHead = Ui.tv(getContext(),
-                    "✎  " + revWho + " · 修改于 " + Fmt.full(latest.at),
+                    "  ✎ " + revWho + " · 修改于 " + Fmt.full(latest.at),
                     12, Ui.ACCENT, true);
-            revBox.addView(rHead);
+            rHead.setSingleLine(true);
+            rHead.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams rhLp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rhLp.weight = 1;
+            revHead.addView(rHead, rhLp);
+            revBox.addView(revHead);
 
             String revRich = latest.text == null ? "" : latest.text;
             if (!Rich.strip(revRich).trim().isEmpty()) {
@@ -774,7 +785,7 @@ public class TimelinePage extends FrameLayout {
         }
 
         // 权限：整条都是点击区；可见范围已经写在上面头部，这里只留一个改权限的入口
-        if (mine) {
+        if (canManage) {
             LinearLayout shareBox = Ui.row(getContext());
             shareBox.setBackground(Ui.round(Ui.ACCENT_SOFT, 12, getContext()));
             shareBox.setPadding(Ui.dp(getContext(), 14), Ui.dp(getContext(), 12),
@@ -822,9 +833,10 @@ public class TimelinePage extends FrameLayout {
         return c;
     }
 
-    /** 卡片头部的可见范围标签：仅自己可看 / 指定给谁看 / 全部可看。 */
+    /** 卡片头部的可见范围标签：本人设备可看 / 仅本人私密 / 指定给谁看 / 所有人可看。 */
     private String visibilityTag(Models.Entry e) {
-        if (Models.VIS_ALL.equals(e.visibility)) return "全部可看";
+        if (Models.VIS_ALL.equals(e.visibility)) return "所有人可看";
+        if (Models.VIS_OWNERS.equals(e.visibility)) return "本人设备可看";
         if (Models.VIS_MEMBERS.equals(e.visibility)) {
             String[] ids = e.sharedTo == null || e.sharedTo.isEmpty()
                     ? new String[0] : e.sharedTo.split(",");
@@ -838,7 +850,7 @@ public class TimelinePage extends FrameLayout {
             if (n == 1) return "指定：" + h.deviceName(only);
             return "指定 " + n + " 台可看";
         }
-        return "仅自己可看";
+        return "仅本人私密";
     }
 
     /**

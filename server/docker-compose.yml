@@ -1,0 +1,12 @@
+services:
+  cike-moment-relay:
+    build: .
+    container_name: cike-moment-relay
+    restart: always
+    ports:
+      - "47833:47833"
+    volumes:
+      - ./data:/data
+    environment:
+      - MOMENT_PORT=47833
+      - MOMENT_TOKEN=

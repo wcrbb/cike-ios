@@ -242,7 +242,13 @@ public class MainActivity extends Activity {
         Sync.get().kick(true);
     }
 
-    /** 移除设备：标记名册 + 轮换密钥 + 广播事件；被踢设备只留自己原创的记录。 */
+    /** 本机是否属于「本人设备」（默认是；只有被主手机设为外人设备才是 false）。 */
+    public boolean isMyDeviceOwner() {
+        Models.Device me = db.device(prefs.deviceId());
+        return me == null || me.isOwnerDevice();
+    }
+
+    /** 移除设备：标记名册 + 轮换密钥 + 广播事件；该设备以前写的所有记录完整保留，绝不清除。 */
     public void removeDevice(String deviceId) {
         db.removeDevice(deviceId);
         long epoch = prefs.bumpEpoch();
@@ -255,7 +261,21 @@ public class MainActivity extends Activity {
             r.put("epoch", epoch);
             emit(Models.EV_REKEY, "", r.toString());
         } catch (Exception ignored) {}
-        Sync.get().state("已移除设备并轮换密钥");
+        Sync.get().state("已移除设备 · 历史记录完整保留");
+        Sync.get().kick(true);
+    }
+
+    /** 主手机修改某台设备的「本人/外人身份、查看范围」或把已移除设备重新加回启用。 */
+    public void updateDeviceRoleAndStatus(Models.Device d, String status, String role, String guestPerm) {
+        if (d == null) return;
+        d.status = status;
+        d.role = role;
+        d.guestPerm = guestPerm;
+        db.putDevice(d);
+        // 切换权限或重新加回时重置对该设备的水位线，下一轮同步立刻把允许它看的历史内容及它自己写的记录补齐
+        db.setCfg("push_" + d.id, "0");
+        prefs.bumpEpoch();
+        Sync.get().state("设备身份与权限已更新");
         Sync.get().kick(true);
     }
 
@@ -394,7 +414,7 @@ public class MainActivity extends Activity {
         e.rev = db.nextRev();
         e.lastOpAt = now;
         e.origin = 0;
-        if (e.visibility == null) e.visibility = Models.VIS_PRIVATE;
+        if (e.visibility == null || e.visibility.isEmpty()) e.visibility = Models.VIS_OWNERS;
         for (int i = 0; i < e.atts.size(); i++) e.atts.get(i).sortOrder = i;
         store.promote(e);
         db.insertEntry(e);
@@ -405,12 +425,11 @@ public class MainActivity extends Activity {
         if (prefs.autoSync()) Sync.get().kick(false);
     }
 
-    // ---------- 修改已发布记录（作者可授权给别人，首次时间永不改变） ----------
+    // ---------- 修改已发布记录（本人设备均可改；外人须被单独授权，首次时间永不改变） ----------
 
-    /** 作者本机永远能改；别的设备必须被单独授权，且当前仍看得见这条。 */
     public boolean canEditEntry(Models.Entry e) {
         if (e == null) return false;
-        return e.canEdit(prefs.deviceId(), e.origin == 0);
+        return e.canEdit(prefs.deviceId(), e.origin == 0 || isMyDeviceOwner());
     }
 
     public void goEditor(Models.Entry existing) {
@@ -418,15 +437,16 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * 保存一次修改（v2.2）：最初发布的原始正文、附件、地点、时间与权限 100% 锁死不动；
-     * 本次修改作为新的 Revision 追加进 revisions，界面上原稿在上方保留、最新修改在下方展示。
+     * 保存一次修改（v2.3）：最初发布的原始正文、附件、地点、时间与权限 100% 锁死不动；
+     * 本次修改作为新的 Revision 追加进 revisions，界面上原稿在上方保留、最新修改连同修改手机头像昵称在下方展示。
      */
     public void saveEdit(String entryId, Models.Draft d) {
         Models.Entry e = db.entry(entryId);
         if (e == null) { toast("这条记录已不存在"); return; }
         boolean author = e.origin == 0;
+        boolean ownerDev = isMyDeviceOwner();
         String me = prefs.deviceId();
-        if (!e.canEdit(me, author)) { toast("这条已经不允许你修改了"); return; }
+        if (!e.canEdit(me, author || ownerDev)) { toast("没有修改权限 · 需主手机或作者授权后才能修改"); return; }
 
         long now = System.currentTimeMillis();
         Models.Revision rev = new Models.Revision();
@@ -466,9 +486,12 @@ public class MainActivity extends Activity {
                 : "已保存修改 · 原作者同步后其它设备会一起更新");
     }
 
-    /** 作者改「谁可以修改这一条」：随时可开可关，关掉后对方立刻改不动。 */
+    /** 本人设备或原作者改「允许哪些外人修改这一条」：随时可开可关，关掉后外人立刻改不动。 */
     public void setEditPermission(Models.Entry e, String editableTo, boolean editAll) {
-        if (e == null || e.origin != 0) { toast("只有作者能设置修改权限"); return; }
+        if (e == null || (e.origin != 0 && !isMyDeviceOwner())) {
+            toast("只有本人设备能设置修改权限");
+            return;
+        }
         db.setEditPermission(e.id, editableTo, editAll);
         refresh();
         Sync.get().kick(true);
@@ -533,18 +556,19 @@ public class MainActivity extends Activity {
 
         if (!e.revisions.isEmpty()) {
             String authorId = e.origin == 0 ? prefs.deviceId() : (e.deviceId == null ? "" : e.deviceId);
-            String authorName = e.origin == 0 ? "自己" : deviceName(authorId);
-            list.addView(versionBlock(e, "最初原稿 · " + authorName + " · " + Fmt.full(e.createdAt),
+            String authorName = deviceName(authorId) + (prefs.deviceId().equals(authorId) ? "（本机）" : "");
+            list.addView(versionBlock(e, authorId, authorName,
+                    "最初原稿 · " + authorName + " · " + Fmt.full(e.createdAt),
                     e.text, e.atts, e.hasLocation() ? Fmt.location(e) : "",
                     e.lat, e.lon, false, holder));
 
             for (int i = 0; i < e.revisions.size(); i++) {
                 Models.Revision r = e.revisions.get(i);
                 boolean latest = (i == e.revisions.size() - 1);
-                String whoLabel = prefs.deviceId().equals(r.who) ? "自己" : deviceName(r.who);
-                String head = "✎ 第 " + (i + 1) + " 次修改" + (latest ? "（当前最新）" : "")
+                String whoLabel = deviceName(r.who) + (prefs.deviceId().equals(r.who) ? "（本机）" : "");
+                String head = "第 " + (i + 1) + " 次修改" + (latest ? "（当前最新）" : "")
                         + " · " + whoLabel + " · " + Fmt.full(r.at);
-                list.addView(versionBlock(e, head, r.text, r.atts,
+                list.addView(versionBlock(e, r.who, whoLabel, head, r.text, r.atts,
                         r.hasLocation() ? Fmt.revisionLocation(r) : "",
                         r.lat, r.lon, latest, holder));
             }
@@ -587,7 +611,8 @@ public class MainActivity extends Activity {
         holder[0] = Dlg.show(this, "修改历史 · 共 " + count + " 次修改", outer);
     }
 
-    private View versionBlock(final Models.Entry ownerEntry, String title, String richText,
+    private View versionBlock(final Models.Entry ownerEntry, String whoId, String whoName,
+                              String title, String richText,
                               java.util.List<Models.Att> atts, String place,
                               final double lat, final double lon, boolean highlight,
                               final AlertDialog[] holder) {
@@ -599,8 +624,18 @@ public class MainActivity extends Activity {
         lp.bottomMargin = Ui.dp(this, 8);
         box.setLayoutParams(lp);
 
+        LinearLayout hRow = Ui.row(this);
+        hRow.setGravity(Gravity.CENTER_VERTICAL);
+        int avSz = Ui.dp(this, 22);
+        View av = Avatar.circle(this, deviceAvatar(whoId), whoId, whoName);
+        LinearLayout.LayoutParams avLp = Ui.lp(avSz, avSz);
+        avLp.rightMargin = Ui.dp(this, 7);
+        hRow.addView(av, avLp);
         TextView hd = Ui.tv(this, title, 12, highlight ? Ui.ACCENT : Ui.MUTED, true);
-        box.addView(hd);
+        LinearLayout.LayoutParams hdLp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hdLp.weight = 1;
+        hRow.addView(hd, hdLp);
+        box.addView(hRow);
 
         String clean = richText == null ? "" : richText;
         if (!Rich.strip(clean).trim().isEmpty()) {
@@ -685,24 +720,22 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 长按菜单「移到暂弃箱」：点一下直接移入，不再二次确认；记录仍可在暂弃箱恢复。
-     *  别人发布的记录只读，不允许删除。 */
+    /** 本人所有设备都可移入暂弃箱/恢复；外人设备严禁删除他人记录。 */
     public void deleteEntry(final Models.Entry e) {
-        if (e.origin != 0) { toast("这条来自其它设备 · 只有查看权限"); return; }
+        if (e.origin != 0 && !isMyDeviceOwner()) { toast("外人设备只有查看权限，不能删除记录"); return; }
         db.setState(e.id, Models.DELETED, System.currentTimeMillis());
-        // 让群里其它设备也删掉共享副本
         emitPurgeEntry(e.id);
         refresh();
         Sync.get().kick(true);
         toast("已移到暂弃箱 · 可在暂弃箱恢复");
     }
 
-    /** 批量：只读记录一律跳过；不在这里重建页面，交给时间轴自己保留勾选状态。 */
     public void batchDelete(java.util.List<String> ids) {
+        boolean owner = isMyDeviceOwner();
         int n = 0;
         for (String id : ids) {
             Models.Entry e = db.entry(id);
-            if (e == null || e.origin != 0) continue;
+            if (e == null || (e.origin != 0 && !owner)) continue;
             db.setState(id, Models.DELETED, System.currentTimeMillis());
             emitPurgeEntry(id);
             n++;
@@ -727,14 +760,15 @@ public class MainActivity extends Activity {
     // ---------- 暂弃箱 ----------
 
     public void restoreEntry(Models.Entry e) {
-        if (e.origin != 0) { toast("这条来自其它设备 · 只读"); return; }
+        if (e.origin != 0 && !isMyDeviceOwner()) { toast("外人设备只读，不能操作"); return; }
         db.setState(e.id, Models.FINAL, System.currentTimeMillis());
         refresh();
+        Sync.get().kick(true);
         toast("已恢复，回到原来的时间位置");
     }
 
     public void purgeEntry(final Models.Entry e) {
-        if (e.origin != 0) { toast("这条来自其它设备 · 只读"); return; }
+        if (e.origin != 0 && !isMyDeviceOwner()) { toast("外人设备只读，不能操作"); return; }
         new AlertDialog.Builder(this)
                 .setTitle("彻底删除？")
                 .setMessage("会连语音、照片、视频原文件一起删掉，无法恢复，"
@@ -1036,7 +1070,7 @@ public class MainActivity extends Activity {
 
     /** 时间轴上的地点行：命名 / 让高德重新解析 / 在地图里看。绝不显示经纬度。 */
     public void locationActions(final Models.Entry e) {
-        if (e.origin != 0) { openMap(e); return; }  // 只读记录：不能在别人设备上改名/重解析
+        if (e.origin != 0 && !isMyDeviceOwner()) { openMap(e); return; }
         CharSequence[] items = {"给这个地点命名", "让高德自动解析地名", "在地图里看"};
         Dlg.list(this, Fmt.location(e), items, new Dlg.OnPick() {
             @Override public void onPick(int w) {
@@ -1087,7 +1121,7 @@ public class MainActivity extends Activity {
 
     /** 发布后的共享/收权：和发布前同一套三项，只写权限事件，不改正文。 */
     public void shareDialog(final Models.Entry e) {
-        if (e.origin != 0) { toast("这条来自其它设备 · 只有查看权限"); return; }
+        if (e.origin != 0 && !isMyDeviceOwner()) { toast("只有本人设备可设置查看与修改权限"); return; }
         final List<Models.Device> all = db.devices(true);
         final java.util.ArrayList<Models.Device> others = new java.util.ArrayList<>();
         for (Models.Device d : all) if (!d.id.equals(prefs.deviceId())) others.add(d);
@@ -1103,13 +1137,13 @@ public class MainActivity extends Activity {
                 new VisDialog.Extra() {
                     @Override public String editSummary() {
                         Models.Entry now = db.entry(e.id);
-                        if (now == null) return "默认锁死 · 点这里授权";
-                        if (now.editAll) return "群内所有设备都可修改 · 点一下可收回";
+                        if (now == null) return "本人设备均可改 · 点这里给外人设备授权";
+                        if (now.editAll) return "所有设备均可修改 · 点一下可收回外人修改权";
                         int n = 0;
                         if (now.editableTo != null)
                             for (String s : now.editableTo.split(",")) if (!s.isEmpty()) n++;
-                        return n > 0 ? "已授权 " + n + " 台设备可修改"
-                                : "默认锁死 · 点这里给谁开";
+                        return n > 0 ? "本人设备 + 已授权 " + n + " 台外人可改"
+                                : "本人设备均可改 · 外人默认不可改";
                     }
                     @Override public String deliverySummary() {
                         return "已送达 " + db.deliveries(e.id).size() + " 台 · 点开看名单";
@@ -1119,7 +1153,8 @@ public class MainActivity extends Activity {
                         if (now == null) return;
                         EditPermDialog.show(MainActivity.this, others,
                                 now.editableTo == null ? "" : now.editableTo,
-                                now.editAll, Models.VIS_ALL.equals(now.visibility),
+                                now.editAll, Models.VIS_ALL.equals(now.visibility)
+                                        || Models.VIS_OWNERS.equals(now.visibility),
                                 new EditPermDialog.Pick() {
                                     @Override public void onPick(String editableTo, boolean editAll) {
                                         setEditPermission(now, editableTo, editAll);
@@ -1134,18 +1169,14 @@ public class MainActivity extends Activity {
     }
 
     private void setAllVisibility(Models.Entry e, String vis, String sharedTo) {
-        if (e.origin != 0) { toast("这条来自其它设备 · 只有查看权限"); return; }
+        if (e.origin != 0 && !isMyDeviceOwner()) { toast("只有本人设备可修改权限"); return; }
         db.setVisibility(e.id, vis, sharedTo);
-        // 关键修复：以前只给 sharedTo 里记过的设备发撤销；「全员可见 → 仅自己」时
-        // sharedTo 是空的，一条撤销都不发，对方设备上那条就赖着不走（时灵时不灵的根因）。
-        // 现在改回仅自己一律向全群广播一次，另外每次同步还带一份 purge 清单兜底。
         if (Models.VIS_PRIVATE.equals(vis)) {
-            // 收回成「仅自己可看」时，一并收回授给别人的「可修改」权限
             db.setEditPermission(e.id, "", false);
             emitPurgeEntry(e.id);
-            db.clearDeliveredEntry(e.id);   // 收回后名单里不再留着已经看不到的设备
+            db.clearDeliveredEntry(e.id);
         }
-        if (Models.VIS_ALL.equals(vis)) {
+        if (Models.VIS_ALL.equals(vis) || Models.VIS_OWNERS.equals(vis)) {
             Models.Entry fresh = db.entry(e.id);
             if (fresh != null) Sync.get().queueForAllRecipients(fresh);
         }
@@ -1153,17 +1184,21 @@ public class MainActivity extends Activity {
         Sync.get().kick(true);
     }
 
-    /** 统一应用发布后的权限选择：仅自己/全员直接切；指定设备逐台发授权或撤销事件。 */
     private void applyVisibility(final Models.Entry e, String vis, String sharedTo) {
-        if (e.origin != 0) { toast("这条来自其它设备 · 只有查看权限"); return; }
+        if (e.origin != 0 && !isMyDeviceOwner()) { toast("只有本人设备可修改权限"); return; }
         if (Models.VIS_PRIVATE.equals(vis)) {
             setAllVisibility(e, vis, "");
-            toast("已收回，仅自己可见");
+            toast("已设为仅本人私密（外人一律不可看）");
+            return;
+        }
+        if (Models.VIS_OWNERS.equals(vis)) {
+            setAllVisibility(e, vis, "");
+            toast("已设为本人设备可看");
             return;
         }
         if (Models.VIS_ALL.equals(vis)) {
             setAllVisibility(e, vis, "");
-            toast("已共享给全部设备");
+            toast("已共享给所有人全部可看");
             return;
         }
         String old = e.sharedTo == null ? "" : e.sharedTo;

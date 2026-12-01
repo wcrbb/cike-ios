@@ -56,6 +56,8 @@ final class SyncEngine: ObservableObject {
     private var pairUntil: Int64 = 0
     private var pendingSemaphore: DispatchSemaphore?
     private var pendingApproved = false
+    private var pendingRole: String = MomentConst.ROLE_SELF
+    private var pendingGuestPerm: String = MomentConst.GUEST_SELECTED
 
     private var mediaParts: [String: [Data?]] = [:]
     private let mediaLock = NSLock()
@@ -270,6 +272,9 @@ final class SyncEngine: ObservableObject {
         peers[id] = info
         let snapshot = peers.values.filter { MomentPayload.nowMs() - $0.seenAt < 25_000 }.sorted { $0.name < $1.name }
         peersLock.unlock()
+        if !MomentPrefs.shared.groupId.isEmpty && info.group == MomentPrefs.shared.groupId {
+            MomentPrefs.shared.rememberPeerIp(id, ip: ip)
+        }
         DispatchQueue.main.async {
             self.discoveredPeers = snapshot
         }
@@ -308,9 +313,13 @@ final class SyncEngine: ObservableObject {
                                 }
                             }
                             if clientFd < 0 { break }
+                            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                            var sinAddr = cliAddr.sin_addr
+                            inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+                            let clientIp = String(cString: ipBuf)
                             self.configureSocketTimeouts(clientFd, seconds: 120)
                             DispatchQueue.global(qos: .userInitiated).async {
-                                self.serveClient(fd: clientFd)
+                                self.serveClient(fd: clientFd, peerIp: clientIp)
                             }
                         }
                     }
@@ -426,6 +435,7 @@ final class SyncEngine: ObservableObject {
             "admin": prefs.adminId,
             "epoch": prefs.epoch,
             "paired": prefs.paired || prefs.isAdmin,
+            "bidir": true,
             "long": MomentCrypto.identityPublicB64(),
             "eph": MomentCrypto.encodePublicKey(eph.publicKey),
             "salt": salt.base64EncodedString()
@@ -494,13 +504,13 @@ final class SyncEngine: ObservableObject {
     }
 
     // MARK: - 服务端处理会话
-    private func serveClient(fd: Int32) {
+    private func serveClient(fd: Int32, peerIp: String = "") {
         defer { Darwin.close(fd) }
         do {
             let first = try readPlainJson(fd)
             let type = (first["t"] as? String) ?? "hello"
             if type == MomentConst.MSG_PAIR {
-                handlePairServer(fd: fd, first: first)
+                handlePairServer(fd: fd, first: first, peerIp: peerIp)
                 return
             }
             guard type == MomentConst.MSG_HELLO,
@@ -521,6 +531,7 @@ final class SyncEngine: ObservableObject {
                 return
             }
             db.touchDevice(peerId, at: MomentPayload.nowMs())
+            if !peerIp.isEmpty { prefs.rememberPeerIp(peerId, ip: peerIp) }
 
             let eph = MomentCrypto.ephemeral()
             let saltB = MomentCrypto.nonce(16)
@@ -550,6 +561,40 @@ final class SyncEngine: ObservableObject {
             try pushTo(wire: wire, peerId: peerId, since: wm, have: Set(haveArr))
             try wire.send(["t": MomentConst.MSG_DONE])
             db.setCfg("push_\(peerId)", String(db.nextRev() - 1))
+
+            // v2.3 单连接双向互推互拉：立刻把对方的新记录、设备明细和本子拉回来
+            let peerBidir = ((first["bidir"] as? Bool) == true) && ((req["bidir"] as? Bool) == true)
+            if peerBidir {
+                try wire.send([
+                    "t": MomentConst.MSG_PULL,
+                    "since": 0,
+                    "have": MediaStore.shared.existingMediaFileNames()
+                ])
+                var more = true
+                var anyDirty = false
+                while more {
+                    let frame = try wire.recv()
+                    let ft = (frame["t"] as? String) ?? ""
+                    if ft == MomentConst.MSG_PUSH {
+                        if applyPush(frame, fromId: peerId) { anyDirty = true }
+                    } else if ft == MomentConst.MSG_MEDIA {
+                        if applyMedia(frame) { anyDirty = true }
+                    } else if ft == MomentConst.MSG_DONE {
+                        more = false
+                    }
+                }
+                let now = MomentPayload.nowMs()
+                DispatchQueue.main.async {
+                    prefs.lastSyncAt = now
+                    if anyDirty {
+                        self.dataChangedTick += 1
+                        BackupManager.triggerExternalMirrorIfEnabled()
+                    }
+                }
+                if anyDirty {
+                    updateState("已同步 · \(MomentFmt.time(now))")
+                }
+            }
         } catch {
             // 传输中断在下一轮自动恢复
         }
@@ -596,11 +641,13 @@ final class SyncEngine: ObservableObject {
 
             let sas = MomentCrypto.sas(sessionKey: key, ephA: eph.publicKey.derRepresentation, ephB: peerEphRaw)
             DispatchQueue.main.async { self.lastSas = sas }
+            prefs.rememberPeerIp(peerId, ip: ip)
 
             let wire = WireChannel(fd: fd, key: key, sendDir: 1, recvDir: 2, engine: self)
             try wire.send([
                 "t": MomentConst.MSG_PULL,
                 "since": 0,
+                "bidir": true,
                 "have": MediaStore.shared.existingMediaFileNames()
             ])
 
@@ -621,6 +668,19 @@ final class SyncEngine: ObservableObject {
                     if applyMedia(frame) { anyDirty = true }
                 } else if ft == MomentConst.MSG_DONE {
                     more = false
+                }
+            }
+
+            // v2.3 单连接双向互推：紧接着把本机的全部新记录、名册、本子反向推给对方
+            if (second["bidir"] as? Bool) == true {
+                let revReq = try wire.recv()
+                if (revReq["t"] as? String) == MomentConst.MSG_PULL {
+                    let db = MomentDB.shared
+                    let wm = Int64(db.cfg("push_\(peerId)", default: "0")) ?? 0
+                    let rHave = (revReq["have"] as? [String]) ?? []
+                    try pushTo(wire: wire, peerId: peerId, since: wm, have: Set(rHave))
+                    try wire.send(["t": MomentConst.MSG_DONE])
+                    db.setCfg("push_\(peerId)", String(db.nextRev() - 1))
                 }
             }
             let now = MomentPayload.nowMs()
@@ -670,7 +730,7 @@ final class SyncEngine: ObservableObject {
             "group": prefs.groupId,
             "epoch": prefs.epoch,
             "apikey": prefs.amapKey,
-            "roster": db.devices(activeOnly: true).map { MomentPayload.deviceDict($0) }
+            "roster": db.devices(activeOnly: false).map { MomentPayload.deviceDict($0) }
         ]
         if prefs.isAdmin && !prefs.transferCode.isEmpty {
             cfg["transfer_hash"] = MomentCrypto.sha256Hex(prefs.transferCode)
@@ -679,6 +739,7 @@ final class SyncEngine: ObservableObject {
         try wire.send([
             "t": MomentConst.MSG_PUSH,
             "entries": ensArr,
+            "notebooks": db.allNotebooks().map { MomentPayload.notebookDict($0) },
             "events": evsArr,
             "purge": purgeArr,
             "envelopes": envsArr,
@@ -751,6 +812,7 @@ final class SyncEngine: ObservableObject {
     private func applyPush(_ frame: [String: Any], fromId: String) -> Bool {
         let db = MomentDB.shared
         let prefs = MomentPrefs.shared
+        var changed = false
 
         if let cfg = frame["config"] as? [String: Any] {
             let group = (cfg["group"] as? String) ?? ""
@@ -758,10 +820,12 @@ final class SyncEngine: ObservableObject {
             let ep = MomentPayload.int64Val(cfg["epoch"])
             let key = (cfg["apikey"] as? String) ?? ""
             let th = (cfg["transfer_hash"] as? String) ?? ""
+            let effectiveAdmin = !admin.isEmpty ? admin : prefs.adminId
+            let fromAdmin = !effectiveAdmin.isEmpty && (fromId == effectiveAdmin)
 
             DispatchQueue.main.async {
                 if !group.isEmpty && group != prefs.groupId && !prefs.hasAdmin { prefs.groupId = group }
-                if !admin.isEmpty && !prefs.hasAdmin { prefs.adminId = admin }
+                if !admin.isEmpty && (!prefs.hasAdmin || fromId == admin) { prefs.adminId = admin }
                 if ep > prefs.epoch { prefs.epoch = ep }
                 if !key.isEmpty && !prefs.hasAmapKey { prefs.amapKey = key }
                 if !th.isEmpty { prefs.adminTransferHash = th }
@@ -770,45 +834,85 @@ final class SyncEngine: ObservableObject {
 
             if let roster = cfg["roster"] as? [[String: Any]] {
                 for item in roster {
-                    guard let d = MomentPayload.parseDevice(item), d.id != prefs.deviceId else { continue }
-                    if let old = db.device(d.id), old.profileRev > d.profileRev {
-                        db.touchDevice(d.id, at: MomentPayload.nowMs())
+                    guard var d = MomentPayload.parseDevice(item) else { continue }
+                    if d.id == prefs.deviceId {
+                        if fromAdmin, var me = db.device(d.id) {
+                            if me.role != d.role || me.guestPerm != d.guestPerm || me.status != d.status {
+                                me.role = d.role
+                                me.guestPerm = d.guestPerm
+                                me.status = d.status
+                                db.putDevice(me)
+                                changed = true
+                                if d.status == MomentConst.DEV_REMOVED { onKicked() }
+                            }
+                        }
                         continue
+                    }
+                    if let old = db.device(d.id) {
+                        if old.name != d.name || old.avatar != d.avatar || old.status != d.status
+                            || old.role != d.role || old.guestPerm != d.guestPerm || old.isAdmin != d.isAdmin {
+                            changed = true
+                        }
+                        if old.profileRev > d.profileRev {
+                            d.name = old.name
+                            d.avatar = old.avatar
+                            d.profileRev = old.profileRev
+                        }
+                        if !fromAdmin && prefs.isAdmin {
+                            d.role = old.role
+                            d.guestPerm = old.guestPerm
+                            d.status = old.status
+                            d.isAdmin = old.isAdmin
+                        }
+                    } else {
+                        changed = true
                     }
                     db.putDevice(d)
                 }
             }
         }
 
-        var changed = false
+        if let nbs = frame["notebooks"] as? [[String: Any]] {
+            let curBooks = db.allNotebooks()
+            for item in nbs {
+                guard let nb = MomentPayload.parseNotebook(item) else { continue }
+                let same = curBooks.contains { $0.id == nb.id && $0.name == nb.name && $0.deleted == nb.deleted }
+                if !same { changed = true }
+                db.mergeNotebook(nb)
+            }
+        }
+
+        let senderDev = db.device(fromId)
+        let senderIsOwner = (senderDev == nil || senderDev!.isOwnerDevice)
+
         if let ens = frame["entries"] as? [[String: Any]] {
             for item in ens {
                 guard var e = MomentPayload.parseEntry(item), e.state != MomentConst.PENDING else { continue }
-                if let local = db.entry(e.id), local.origin == 0 {
-                    // 别人对我原创记录的修改回传：原稿正文、原稿附件、原稿位置与权限永远锁死不覆盖
-                    guard local.canEdit(myDeviceId: fromId, isAuthorDevice: false) else { continue }
-                    e.origin = 0
+                let isMine = (e.deviceId == prefs.deviceId)
+                if let local = db.entry(e.id) {
+                    guard local.canEdit(myDeviceId: fromId, isAuthorDevice: senderIsOwner) else { continue }
+                    e.origin = isMine ? 0 : local.origin
                     e.createdAt = local.createdAt
                     e.publishedAt = local.publishedAt
                     e.tzId = local.tzId
                     e.notebookId = local.notebookId
                     e.deviceId = local.deviceId
-                    e.state = local.state
                     e.text = local.text
                     e.lat = local.lat
                     e.lon = local.lon
                     e.accuracy = local.accuracy
-                    e.address = local.address
+                    if !local.address.isEmpty { e.address = local.address }
                     e.locationAt = local.locationAt
                     e.atts = local.atts
-                    e.visibility = local.visibility
-                    e.sharedTo = local.sharedTo
-                    e.editableTo = local.editableTo
-                    e.editAll = local.editAll
-                    e.rev = db.nextRev()
-                    e.lastOpAt = MomentPayload.nowMs()
+                    if !senderIsOwner {
+                        e.state = local.state
+                        e.visibility = local.visibility
+                        e.sharedTo = local.sharedTo
+                        e.editableTo = local.editableTo
+                        e.editAll = local.editAll
+                    }
                 } else {
-                    e.origin = 1
+                    e.origin = isMine ? 0 : 1
                 }
                 if e.lastOpAt <= 0 { e.lastOpAt = MomentPayload.nowMs() }
                 if db.mergeRemote(e) { changed = true }
@@ -824,7 +928,9 @@ final class SyncEngine: ObservableObject {
             }
         }
 
-        if let pg = frame["purge"] as? [String] {
+        let myDev = db.device(prefs.deviceId)
+        let amOwner = (myDev == nil || myDev!.isOwnerDevice)
+        if !amOwner, let pg = frame["purge"] as? [String] {
             for id in pg where !id.isEmpty {
                 deleteSharedEntry(id)
                 changed = true
@@ -1022,13 +1128,12 @@ final class SyncEngine: ObservableObject {
 
     private func onKicked() {
         let prefs = MomentPrefs.shared
-        MomentDB.shared.purgeSharedNotOwn(prefs.deviceId)
         DispatchQueue.main.async {
             prefs.paired = false
             prefs.adminId = ""
             self.dataChangedTick += 1
         }
-        updateState("已被移出这个群 · 只保留你自己写的记录")
+        updateState("已被移出同步组 · 已有记录完整保留，停止后续同步")
     }
 
     // MARK: - 配对：主手机等待添加 / 新设备加入群
@@ -1052,13 +1157,15 @@ final class SyncEngine: ObservableObject {
         respondToPairPrompt(approved: false)
     }
 
-    func respondToPairPrompt(approved: Bool) {
+    func respondToPairPrompt(approved: Bool, role: String = MomentConst.ROLE_SELF, guestPerm: String = MomentConst.GUEST_SELECTED) {
         pendingApproved = approved
+        pendingRole = role.isEmpty ? MomentConst.ROLE_SELF : role
+        pendingGuestPerm = guestPerm.isEmpty ? MomentConst.GUEST_SELECTED : guestPerm
         pendingSemaphore?.signal()
         DispatchQueue.main.async { self.pendingPairPrompt = nil }
     }
 
-    private func handlePairServer(fd: Int32, first: [String: Any]) {
+    private func handlePairServer(fd: Int32, first: [String: Any], peerIp: String = "") {
         let code = (first["code"] as? String) ?? ""
         guard let activeCode = pairCode, MomentPayload.nowMs() <= pairUntil, activeCode == code else {
             writePlainMsg(fd, type: "deny", msg: "配对码不对，或主手机没在等待添加")
@@ -1111,18 +1218,22 @@ final class SyncEngine: ObservableObject {
 
         do {
             try writeHello(fd, eph: eph, salt: saltB, type: MomentConst.MSG_HELLO, code: nil)
-            let d = DeviceItem(
-                id: peerId,
-                name: peerName,
-                model: peerModel,
-                pubKey: peerLongB64,
-                fingerprint: MomentCrypto.fingerprint(peerLong),
-                status: MomentConst.DEV_ACTIVE,
-                joinedAt: MomentPayload.nowMs(),
-                lastSeen: MomentPayload.nowMs(),
-                isAdmin: 0
-            )
-            MomentDB.shared.putDevice(d)
+            let db = MomentDB.shared
+            var d = db.device(peerId) ?? DeviceItem()
+            d.id = peerId
+            d.name = peerName
+            d.model = peerModel
+            d.pubKey = peerLongB64
+            d.fingerprint = MomentCrypto.fingerprint(peerLong)
+            d.status = MomentConst.DEV_ACTIVE
+            if d.joinedAt <= 0 { d.joinedAt = MomentPayload.nowMs() }
+            d.lastSeen = MomentPayload.nowMs()
+            d.isAdmin = 0
+            d.role = pendingRole
+            d.guestPerm = pendingGuestPerm
+            db.putDevice(d)
+            db.setCfg("push_\(peerId)", "0")
+            if !peerIp.isEmpty { MomentPrefs.shared.rememberPeerIp(peerId, ip: peerIp) }
             pairCode = nil
             DispatchQueue.main.async { self.activePairCode = nil }
 
@@ -1132,6 +1243,7 @@ final class SyncEngine: ObservableObject {
                 let haveArr = (req["have"] as? [String]) ?? []
                 try pushTo(wire: wire, peerId: peerId, since: 0, have: Set(haveArr))
                 try wire.send(["t": MomentConst.MSG_DONE])
+                db.setCfg("push_\(peerId)", String(db.nextRev() - 1))
             }
             updateState("已添加「\(peerName)」")
             DispatchQueue.main.async { self.dataChangedTick += 1 }
@@ -1208,6 +1320,7 @@ final class SyncEngine: ObservableObject {
                     else if ft == MomentConst.MSG_DONE { more = false }
                 }
 
+                MomentPrefs.shared.rememberPeerIp(peerId, ip: ip)
                 DispatchQueue.main.async {
                     MomentPrefs.shared.paired = true
                     self.lastSas = mineSas
@@ -1215,6 +1328,7 @@ final class SyncEngine: ObservableObject {
                     self.updateState("已加入群 · 核对码 \(mineSas)")
                     completion(true, "已成功加入群！核对码：\(mineSas)")
                 }
+                self.kick(manual: false)
             } catch {
                 DispatchQueue.main.async { completion(false, "配对连接中断：\(error.localizedDescription)") }
             }
@@ -1233,8 +1347,11 @@ final class SyncEngine: ObservableObject {
             if manual { updateState("正在同步…") }
             return
         }
-        guard isOnWiFi else {
-            updateState("未连接 WiFi · 连上同一 WiFi 会自动同步")
+        let prefs = MomentPrefs.shared
+        let hasRelay = prefs.relayEnabled && !prefs.relayUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let wifi = isOnWiFi
+        guard wifi || hasRelay else {
+            updateState("未连接 WiFi · 连上同一 WiFi 或配置 NAS 服务器后自动同步")
             return
         }
         if !manual && (nowMs - lastRound < 1_000) { return }
@@ -1244,19 +1361,33 @@ final class SyncEngine: ObservableObject {
 
         DispatchQueue.global(qos: .userInitiated).async {
             defer { self.syncing = false }
-            var ips = self.livePeerIps()
-            if ips.isEmpty {
-                self.sendBeacon()
-                for _ in 0..<4 where ips.isEmpty {
-                    Thread.sleep(forTimeInterval: 0.5)
-                    ips = self.livePeerIps()
+            var relayOk = false
+            if hasRelay {
+                do {
+                    _ = try RelayClient.syncOnce()
+                    relayOk = true
+                    self.updateState("已通过服务器同步 · \(MomentFmt.time(MomentPayload.nowMs()))")
+                } catch {
+                    if manual && !wifi {
+                        self.updateState("连不上服务器 · \(error.localizedDescription)")
+                    }
                 }
             }
-            for ip in ips {
-                self.runClientSync(ip: ip, port: Self.TCP_PORT, manual: manual)
-            }
-            if ips.isEmpty {
-                self.updateState("等对方上线 · 同一 WiFi 即可自动同步")
+            if wifi {
+                var ips = self.livePeerIps()
+                if ips.isEmpty {
+                    self.sendBeacon()
+                    for _ in 0..<4 where ips.isEmpty {
+                        Thread.sleep(forTimeInterval: 0.5)
+                        ips = self.livePeerIps()
+                    }
+                }
+                for ip in ips {
+                    self.runClientSync(ip: ip, port: Self.TCP_PORT, manual: manual && !relayOk)
+                }
+                if ips.isEmpty && !relayOk {
+                    self.updateState("等对方上线 · 同一 WiFi 即可自动同步")
+                }
             }
         }
     }
@@ -1269,9 +1400,13 @@ final class SyncEngine: ObservableObject {
             out.append(p.ip)
         }
         peersLock.unlock()
-        let manualIp = MomentPrefs.shared.manualIp.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefs = MomentPrefs.shared
+        let manualIp = prefs.manualIp.trimmingCharacters(in: .whitespacesAndNewlines)
         if !manualIp.isEmpty && !out.contains(manualIp) {
             out.append(manualIp)
+        }
+        for hip in prefs.knownPeerIps() where !hip.isEmpty && !out.contains(hip) {
+            out.append(hip)
         }
         return out
     }

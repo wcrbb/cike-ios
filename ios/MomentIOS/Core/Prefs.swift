@@ -75,6 +75,16 @@ final class MomentPrefs: ObservableObject {
     @Published var lastExternalBackupAt: Int64 {
         didSet { ud.set(lastExternalBackupAt, forKey: "last_external_backup_at") }
     }
+    /// v2.3 NAS / 云端服务器同步接口配置
+    @Published var relayEnabled: Bool {
+        didSet { ud.set(relayEnabled, forKey: "relay_enabled") }
+    }
+    @Published var relayUrl: String {
+        didSet { ud.set(relayUrl, forKey: "relay_url") }
+    }
+    @Published var relayToken: String {
+        didSet { ud.set(relayToken, forKey: "relay_token") }
+    }
 
     let deviceId: String
 
@@ -118,6 +128,9 @@ final class MomentPrefs: ObservableObject {
         autoExternalBackup = ud.bool(forKey: "auto_external_backup")
         externalFolderName = ud.string(forKey: "external_folder_name") ?? ""
         lastExternalBackupAt = Int64(ud.integer(forKey: "last_external_backup_at"))
+        relayEnabled = ud.bool(forKey: "relay_enabled")
+        relayUrl = ud.string(forKey: "relay_url") ?? ""
+        relayToken = ud.string(forKey: "relay_token") ?? ""
     }
 
     var palette: ThemePalette {
@@ -160,6 +173,31 @@ final class MomentPrefs: ObservableObject {
     var externalBookmarkData: Data? {
         get { ud.data(forKey: "external_backup_bookmark") }
         set { ud.set(newValue, forKey: "external_backup_bookmark") }
+    }
+
+    private let peerIpLock = NSLock()
+
+    func rememberPeerIp(_ peerId: String, ip: String) {
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !peerId.isEmpty, !trimmed.isEmpty, !trimmed.hasPrefix("127.") else { return }
+        peerIpLock.lock()
+        defer { peerIpLock.unlock() }
+        var map = (ud.dictionary(forKey: "known_peer_ips") as? [String: String]) ?? [:]
+        if map[peerId] != trimmed {
+            map[peerId] = trimmed
+            ud.set(map, forKey: "known_peer_ips")
+        }
+    }
+
+    func knownPeerIps() -> [String] {
+        peerIpLock.lock()
+        defer { peerIpLock.unlock() }
+        guard let map = ud.dictionary(forKey: "known_peer_ips") as? [String: String] else { return [] }
+        var out: [String] = []
+        for ip in map.values where !ip.isEmpty && !out.contains(ip) {
+            out.append(ip)
+        }
+        return out
     }
 
     static func randomDigits(_ count: Int) -> String {

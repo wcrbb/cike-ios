@@ -64,6 +64,115 @@ public class SyncSettingsPage extends SubPage {
                 + "间隔越短越费电，也会更频繁占用同一 WiFi。"
                 + "设备管理里的主手机、添加设备、设备明细不在这里。"));
         body().addView(g);
+
+        body().addView(section("NAS / 云端服务器（可选）"));
+        LinearLayout gNas = group();
+        gNas.addView(switchRow("启用 NAS / 服务器同步", h.prefs.relayEnabled(),
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        boolean next = !h.prefs.relayEnabled();
+                        if (next && h.prefs.relayUrl().isEmpty()) {
+                            h.toast("请先填写 NAS 或服务器地址");
+                            relayUrlDialog(true);
+                            return;
+                        }
+                        h.prefs.relayEnabled(next);
+                        if (next) h.syncNow();
+                        h.toast(next ? "NAS / 服务器同步已开启" : "NAS / 服务器同步已关闭");
+                        h.goSyncSettings();
+                    }
+                }));
+        gNas.addView(Ui.line(getContext()));
+        String curUrl = h.prefs.relayUrl();
+        gNas.addView(row("NAS / 服务器地址",
+                curUrl.isEmpty() ? "未填写 · 例如 192.168.1.88:47833 或 https://域名" : curUrl,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { relayUrlDialog(false); }
+                }));
+        gNas.addView(Ui.line(getContext()));
+        String curTok = h.prefs.relayToken();
+        gNas.addView(row("访问口令（可选）",
+                curTok.isEmpty() ? "未设置 · 若服务端配置了口令则在此填入" : "已设置（" + curTok.length() + " 位）",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { relayTokenDialog(); }
+                }));
+        gNas.addView(Ui.line(getContext()));
+        gNas.addView(row("测试服务器连接",
+                "检查地址和口令是否接通，并立即触发一次同步",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { testRelayNow(); }
+                }));
+        gNas.addView(Ui.line(getContext()));
+        gNas.addView(note("家里有 NAS 或云服务器时可填入此接口：即便几台手机不同时亮屏或不在同一局域网，"
+                + "也能通过 NAS 自动中转对齐全部设备名册、本子与记录。未开启时默认走纯局域网同步。"));
+        body().addView(gNas);
+    }
+
+    private void relayUrlDialog(final boolean autoEnable) {
+        final EditText et = new EditText(getContext());
+        et.setHint("例如 192.168.1.88:47833 或 https://nas.example.com");
+        et.setText(h.prefs.relayUrl());
+        et.setSingleLine(true);
+        et.setPadding(Ui.dp(getContext(), 20), Ui.dp(getContext(), 14),
+                Ui.dp(getContext(), 20), Ui.dp(getContext(), 14));
+        new AlertDialog.Builder(getContext())
+                .setTitle("NAS / 服务器地址")
+                .setMessage("填入运行 moment_server.py 或 Docker 镜像的 NAS / 服务器地址与端口。")
+                .setView(et)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        String u = et.getText().toString().trim();
+                        h.prefs.relayUrl(u);
+                        if (u.isEmpty()) h.prefs.relayEnabled(false);
+                        else if (autoEnable) h.prefs.relayEnabled(true);
+                        if (h.prefs.relayEnabled()) h.syncNow();
+                        h.toast(u.isEmpty() ? "已清空服务器地址" : "服务器地址已保存");
+                        h.goSyncSettings();
+                    }
+                }).show();
+    }
+
+    private void relayTokenDialog() {
+        final EditText et = new EditText(getContext());
+        et.setHint("留空表示无口令");
+        et.setText(h.prefs.relayToken());
+        et.setSingleLine(true);
+        et.setPadding(Ui.dp(getContext(), 20), Ui.dp(getContext(), 14),
+                Ui.dp(getContext(), 20), Ui.dp(getContext(), 14));
+        new AlertDialog.Builder(getContext())
+                .setTitle("服务器访问口令")
+                .setMessage("如果启动服务端时加了 --token 口令，请填同一串字符；没设口令则留空。")
+                .setView(et)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        h.prefs.relayToken(et.getText().toString().trim());
+                        h.toast("访问口令已保存");
+                        h.goSyncSettings();
+                    }
+                }).show();
+    }
+
+    private void testRelayNow() {
+        final String u = h.prefs.relayUrl();
+        if (u.isEmpty()) {
+            h.toast("请先填写 NAS / 服务器地址");
+            relayUrlDialog(true);
+            return;
+        }
+        h.toast("正在测试连接…");
+        RelaySync.testConnection(u, h.prefs.relayToken(), new RelaySync.Callback() {
+            @Override public void done(final boolean ok, final String msg) {
+                tick.post(new Runnable() {
+                    @Override public void run() {
+                        h.toast(msg);
+                        if (ok && h.prefs.relayEnabled()) h.syncNow();
+                        updateState();
+                    }
+                });
+            }
+        });
     }
 
     private void updateState() {

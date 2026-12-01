@@ -10,7 +10,7 @@ struct TimelineView: View {
     @State private var otherDeviceSheetId: String? = nil
     @State private var renamingPlaceEntry: EntryItem? = nil
     @State private var customPlaceInput: String = ""
-    @State private var dummyVis = MomentConst.VIS_PRIVATE
+    @State private var dummyVis = MomentConst.VIS_OWNERS
     @State private var dummyShared = ""
     @State private var dummyEditTo = ""
     @State private var dummyEditAll = false
@@ -339,9 +339,11 @@ struct TimelineView: View {
 
     // MARK: - 单条记录卡片（上半部分：最初原稿永久锁死；下半部分：最新一次修改 + 查看历史修改记录）
     private func entryCard(_ e: EntryItem, isPinned: Bool) -> some View {
-        let mine = (e.origin == 0)
+        let mine = (e.origin == 0 || e.deviceId == vm.prefs.deviceId)
+        let canManage = mine || vm.isMyDeviceOwner
         let authorId = mine ? vm.prefs.deviceId : e.deviceId
-        let who = mine ? "自己" : vm.deviceName(authorId)
+        let authorBaseName = vm.deviceName(authorId)
+        let who = mine ? "\(authorBaseName)（本机）" : authorBaseName
         let latest = e.latestRevision
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -358,7 +360,7 @@ struct TimelineView: View {
                     if mine { vm.navigate(.profile) }
                     else { otherDeviceSheetId = authorId }
                 } label: {
-                    AvatarCircleView(base64: vm.deviceAvatar(authorId), seed: authorId, label: who, size: 28)
+                    AvatarCircleView(base64: vm.deviceAvatar(authorId), seed: authorId, label: authorBaseName, size: 28)
                 }
                 .buttonStyle(.plain)
 
@@ -369,8 +371,8 @@ struct TimelineView: View {
 
                 Spacer()
 
-                if mine {
-                    let isPriv = (e.visibility != MomentConst.VIS_ALL && e.visibility != MomentConst.VIS_MEMBERS)
+                if canManage {
+                    let isPriv = (e.visibility == MomentConst.VIS_PRIVATE)
                     Button {
                         guard !vm.selectMode else { return }
                         permSheetEntry = e
@@ -408,7 +410,7 @@ struct TimelineView: View {
 
             if e.hasLocation {
                 Menu {
-                    if mine {
+                    if canManage {
                         Button("给这个地点命名") {
                             customPlaceInput = e.address
                             renamingPlaceEntry = e
@@ -430,13 +432,27 @@ struct TimelineView: View {
                 }
             }
 
-            // 下半部分（方案 B）：若被修改过，直接展开「最新一次修改」完整内容
+            // 下半部分（方案 B + 修改手机圆形头像与昵称）：原版保留在上方，下方独立展示最新修改
             if let rev = latest {
-                let revWho = (rev.who == vm.prefs.deviceId) ? "自己" : vm.deviceName(rev.who)
+                let revMine = (rev.who == vm.prefs.deviceId)
+                let revBaseName = vm.deviceName(rev.who)
+                let revWho = revMine ? "\(revBaseName)（本机）" : revBaseName
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("✎  \(revWho) · 修改于 \(MomentFmt.full(rev.at))")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(palette.accent)
+                    HStack(spacing: 7) {
+                        Button {
+                            guard !vm.selectMode else { return }
+                            if revMine { vm.navigate(.profile) }
+                            else if !rev.who.isEmpty { otherDeviceSheetId = rev.who }
+                        } label: {
+                            AvatarCircleView(base64: vm.deviceAvatar(rev.who), seed: rev.who, label: revBaseName, size: 24)
+                        }
+                        .buttonStyle(.plain)
+
+                        Text("✎ \(revWho) · 修改于 \(MomentFmt.full(rev.at))")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(palette.accent)
+                            .lineLimit(1)
+                    }
 
                     if !RichText.strip(rev.text).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(RichText.attributedString(rev.text, palette: palette, fontSize: 15))
@@ -471,8 +487,8 @@ struct TimelineView: View {
                 .background(RoundedRectangle(cornerRadius: 12).fill(palette.bg))
             }
 
-            // 作者本机底部「👥 权限 ›」入口
-            if mine {
+            // 本人设备或作者本机底部「👥 权限 ›」入口
+            if canManage {
                 Button {
                     guard !vm.selectMode else { return }
                     permSheetEntry = e
@@ -486,6 +502,7 @@ struct TimelineView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 11)
                     .background(RoundedRectangle(cornerRadius: 12).fill(palette.soft))
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .padding(.top, 2)
@@ -551,7 +568,7 @@ struct TimelineView: View {
                 vm.selectMode = true
                 vm.selectedIds = [e.id]
             }
-            if mine {
+            if canManage {
                 Button(role: .destructive) {
                     vm.moveToTrash(e)
                 } label: {
@@ -562,13 +579,14 @@ struct TimelineView: View {
     }
 
     private func visibilityTagText(_ e: EntryItem) -> String {
-        if e.visibility == MomentConst.VIS_ALL { return "全部可看" }
+        if e.visibility == MomentConst.VIS_ALL { return "所有人可看" }
+        if e.visibility == MomentConst.VIS_OWNERS { return "本人设备可看" }
         if e.visibility == MomentConst.VIS_MEMBERS {
             let ids = e.sharedTo.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             if ids.count == 1 { return "指定：\(vm.deviceName(ids[0]))" }
             return "指定 \(ids.count) 台可看"
         }
-        return "仅自己可看"
+        return "仅本人私密"
     }
 
     private func resolvePlace(_ e: EntryItem) {

@@ -15,7 +15,7 @@ import java.util.List;
  */
 public final class Db extends SQLiteOpenHelper {
     private static final String NAME = "moment.db";
-    private static final int VERSION = 6;
+    private static final int VERSION = 7;
     public static final String DEFAULT_NOTEBOOK = "default";
 
     private static final String T_NB = "notebooks";
@@ -76,7 +76,9 @@ public final class Db extends SQLiteOpenHelper {
                 + "status TEXT NOT NULL DEFAULT 'ACTIVE', joined_at INTEGER, last_seen INTEGER, "
                 + "is_admin INTEGER NOT NULL DEFAULT 0, "
                 + "avatar TEXT NOT NULL DEFAULT '', "
-                + "profile_rev INTEGER NOT NULL DEFAULT 0)");
+                + "profile_rev INTEGER NOT NULL DEFAULT 0, "
+                + "role TEXT NOT NULL DEFAULT 'self', "
+                + "guest_perm TEXT NOT NULL DEFAULT 'selected')");
         d.execSQL("CREATE TABLE " + T_EVENT + " ("
                 + "id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT, payload_json TEXT, "
                 + "created_at INTEGER, rev INTEGER, delivered INTEGER NOT NULL DEFAULT 0)");
@@ -135,6 +137,11 @@ public final class Db extends SQLiteOpenHelper {
         if (oldV < 6) {
             // v6：保留最初发布的原始正文与附件，每次修改追加到 revisions_json。
             addColumnTo(d, T_ENTRY, "revisions_json", "TEXT NOT NULL DEFAULT '[]'");
+        }
+        if (oldV < 7) {
+            // v7：设备分「本人设备 / 外人设备」及外人查看范围（全部可看 / 选择内容可看）。
+            addColumnTo(d, T_DEV, "role", "TEXT NOT NULL DEFAULT 'self'");
+            addColumnTo(d, T_DEV, "guest_perm", "TEXT NOT NULL DEFAULT 'selected'");
         }
     }
 
@@ -232,6 +239,33 @@ public final class Db extends SQLiteOpenHelper {
         getWritableDatabase().update(T_NB, v, "id=?", new String[]{id});
     }
 
+    public List<Models.Notebook> allNotebooks() {
+        ArrayList<Models.Notebook> out = new ArrayList<>();
+        Cursor c = getReadableDatabase().query(T_NB, null, null, null,
+                null, null, "created_at ASC");
+        while (c.moveToNext()) {
+            Models.Notebook n = new Models.Notebook();
+            n.id = c.getString(c.getColumnIndexOrThrow("id"));
+            n.name = c.getString(c.getColumnIndexOrThrow("name"));
+            n.createdAt = c.getLong(c.getColumnIndexOrThrow("created_at"));
+            n.deleted = c.getInt(c.getColumnIndexOrThrow("deleted"));
+            out.add(n);
+        }
+        c.close();
+        return out;
+    }
+
+    public void mergeNotebook(Models.Notebook n) {
+        if (n == null || n.id == null || n.id.isEmpty()) return;
+        ContentValues v = new ContentValues();
+        v.put("id", n.id);
+        v.put("name", n.name == null ? "随手记" : n.name);
+        v.put("created_at", n.createdAt);
+        v.put("deleted", DEFAULT_NOTEBOOK.equals(n.id) ? 0 : n.deleted);
+        getWritableDatabase().insertWithOnConflict(T_NB, null, v,
+                SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
     // ---------- 记录 ----------
 
     public void insertEntry(Models.Entry e) {
@@ -247,18 +281,29 @@ public final class Db extends SQLiteOpenHelper {
         }
     }
 
-    /** 同步接入：按 ID 只增不覆盖；删除/恢复/授权变更按「最后操作者胜」比较 rev。 */
+    private static boolean eqStr(String a, String b) {
+        String x = a == null ? "" : a;
+        String y = b == null ? "" : b;
+        return x.equals(y);
+    }
+
+    /** 同步接入：支持多设备多跳接力（收下变更后推进本机 rev 水位线，同时避免内容相同时乒乓循环）。 */
     public boolean mergeRemote(Models.Entry remote) {
         Models.Entry local = entry(remote.id);
         if (local != null) {
-            if (remote.rev < local.rev) return false;
-            if (remote.rev == local.rev) {
-                if (remote.lastOpAt < local.lastOpAt) return false;
-                if (remote.lastOpAt == local.lastOpAt
-                        && remote.deviceId != null && local.deviceId != null
-                        && remote.deviceId.compareTo(local.deviceId) <= 0) return false;
-            }
+            int rRevs = remote.revisions == null ? 0 : remote.revisions.size();
+            int lRevs = local.revisions == null ? 0 : local.revisions.size();
+            boolean sameContent = rRevs == lRevs
+                    && eqStr(remote.state, local.state)
+                    && eqStr(remote.visibility, local.visibility)
+                    && eqStr(remote.sharedTo, local.sharedTo)
+                    && eqStr(remote.editableTo, local.editableTo)
+                    && remote.editAll == local.editAll;
+            if (sameContent) return false;
+            if (rRevs < lRevs) return false;
+            if (rRevs == lRevs && remote.lastOpAt < local.lastOpAt) return false;
         }
+        remote.rev = nextRev();
         SQLiteDatabase d = getWritableDatabase();
         d.beginTransaction();
         try {
@@ -485,10 +530,10 @@ public final class Db extends SQLiteOpenHelper {
                 "state=?", new String[]{Models.PENDING});
     }
 
-    /** 暂弃箱只列本机原创：别人发布的记录在任何设备上都不允许删改。 */
+    /** 本人所有设备都可在暂弃箱看到和恢复已删记录。 */
     public List<Models.Entry> deletedOwnEntries() {
         ArrayList<Models.Entry> out = new ArrayList<>();
-        Cursor c = getReadableDatabase().query(T_ENTRY, null, "state=? AND origin=0",
+        Cursor c = getReadableDatabase().query(T_ENTRY, null, "state=?",
                 new String[]{Models.DELETED}, null, null,
                 "published_at DESC, created_at DESC", "200");
         while (c.moveToNext()) out.add(fill(c));
@@ -559,11 +604,9 @@ public final class Db extends SQLiteOpenHelper {
         return yes2;
     }
 
-    /** 被踢出 / 撤销授权：清掉「别人写的共享记录」，只保留自己原创的。 */
+    /** 按用户定稿口径：设备被移除后，已有记录一律完整保留，绝不随移除清除。 */
     public int purgeSharedNotOwn(String myDeviceId) {
-        return getWritableDatabase().delete(T_ENTRY,
-                "origin=1 AND (device_id IS NULL OR device_id<>?)",
-                new String[]{myDeviceId});
+        return 0;
     }
 
     public Models.Entry entry(String id) {
@@ -650,31 +693,43 @@ public final class Db extends SQLiteOpenHelper {
         return out;
     }
 
-    /** 同步时挑出「本机原创、已发布、允许给目标设备看」的记录。
-     *  私密记录、暂弃箱以外的草稿、以及未发布的待定稿都不离开本机。 */
+    /**
+     * v7 全量接力与外人分级同步：
+     * - 目标为「本人设备（role=self）」：推送本机持有的全部记录（含从第 3、4 台设备收来的记录），实现多设备无缝接力；
+     * - 目标为「外人设备（role=guest）」：按外人权限（全部可看 / 选择内容可看）严格过滤。
+     */
     public List<Models.Entry> shareableFor(String targetDeviceId, long sinceRev, int limit) {
         ArrayList<Models.Entry> out = new ArrayList<>();
+        Models.Device target = device(targetDeviceId);
+        boolean targetIsOwner = (target == null || target.isOwnerDevice());
+
         Cursor c = getReadableDatabase().query(T_ENTRY, null,
-                "origin=0 AND state<>? AND rev>?",
+                "state<>? AND rev>?",
                 new String[]{Models.PENDING, String.valueOf(sinceRev)},
                 null, null, "rev ASC", String.valueOf(limit));
+        java.util.HashSet<String> included = new java.util.HashSet<>();
         while (c.moveToNext()) {
             Models.Entry e = fill(c);
-            if (e.visibleTo(targetDeviceId)) out.add(e);
+            if (targetIsOwner) {
+                out.add(e);
+                included.add(e.id);
+            } else if (!Models.DELETED.equals(e.state) && e.visibleToDevice(target, targetDeviceId)) {
+                out.add(e);
+                included.add(e.id);
+            }
         }
         c.close();
-        // 编辑回传：本机被授权改过的「别人原创」副本，只回推给原作者本人。
-        // 不受 since 限制（作者的水位线可能因别的操作涨得比这条更高），
-        // mergeRemote 按 rev 比较，重复收到也不会覆盖新内容。
+
         org.json.JSONArray pending = pendingEdits();
         for (int i = 0; i < pending.length(); i++) {
             String id = pending.optString(i, "");
-            if (id.isEmpty()) continue;
+            if (id.isEmpty() || included.contains(id)) continue;
             Models.Entry e = entry(id);
-            if (e != null && e.origin == 1 && Models.FINAL.equals(e.state)
-                    && targetDeviceId.equals(e.deviceId)) {
-                e.atts.clear();          // 下面统一加载一次，避免附件重复
+            if (e != null && Models.FINAL.equals(e.state)
+                    && (targetIsOwner || targetDeviceId.equals(e.deviceId))) {
+                e.atts.clear();
                 out.add(e);
+                included.add(id);
             }
         }
         for (Models.Entry e : out) loadAtts(e);
@@ -682,18 +737,20 @@ public final class Db extends SQLiteOpenHelper {
     }
 
     /**
-     * 权限兜底：本机原创、但目标设备「不该再持有」的记录 ID。
-     * 覆盖三种情况：改成仅自己 / 指定成员被移出 / 本地已删除。
-     * 对方每次同步都会拿到这份清单，即使授权事件丢了，刷新一次也必定消失。
+     * 权限兜底：仅针对外人设备返回它无权继续持有的记录 ID；
+     * 本人设备拥有全部查看权，删除走 state=DELETED 同步进暂弃箱，不硬删。
      */
     public List<String> purgeIdsFor(String targetDeviceId, long sinceRev, int limit) {
         ArrayList<String> out = new ArrayList<>();
+        Models.Device target = device(targetDeviceId);
+        if (target == null || target.isOwnerDevice()) return out;
+
         Cursor c = getReadableDatabase().query(T_ENTRY, null,
-                "origin=0 AND rev>?", new String[]{String.valueOf(sinceRev)},
+                "rev>?", new String[]{String.valueOf(sinceRev)},
                 null, null, "rev ASC", String.valueOf(limit));
         while (c.moveToNext()) {
             Models.Entry e = fill(c);
-            if (!e.visibleTo(targetDeviceId) || Models.DELETED.equals(e.state)
+            if (!e.visibleToDevice(target, targetDeviceId) || Models.DELETED.equals(e.state)
                     || Models.PENDING.equals(e.state)) out.add(e.id);
         }
         c.close();
@@ -835,6 +892,12 @@ public final class Db extends SQLiteOpenHelper {
         if (av >= 0) d.avatar = c.getString(av) == null ? "" : c.getString(av);
         int pr = c.getColumnIndex("profile_rev");
         if (pr >= 0) d.profileRev = c.getLong(pr);
+        int rl = c.getColumnIndex("role");
+        if (rl >= 0 && c.getString(rl) != null && !c.getString(rl).isEmpty())
+            d.role = c.getString(rl);
+        int gp = c.getColumnIndex("guest_perm");
+        if (gp >= 0 && c.getString(gp) != null && !c.getString(gp).isEmpty())
+            d.guestPerm = c.getString(gp);
         return d;
     }
 
@@ -851,6 +914,8 @@ public final class Db extends SQLiteOpenHelper {
         v.put("is_admin", d.isAdmin);
         v.put("avatar", d.avatar == null ? "" : d.avatar);
         v.put("profile_rev", d.profileRev);
+        v.put("role", d.role == null || d.role.isEmpty() ? Models.ROLE_SELF : d.role);
+        v.put("guest_perm", d.guestPerm == null || d.guestPerm.isEmpty() ? Models.GUEST_SELECTED : d.guestPerm);
         getWritableDatabase().insertWithOnConflict(T_DEV, null, v,
                 SQLiteDatabase.CONFLICT_REPLACE);
     }
