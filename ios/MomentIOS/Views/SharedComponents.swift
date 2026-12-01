@@ -288,10 +288,16 @@ struct VisibilityPermSheet: View {
                     Text("✓")
                         .font(.system(size: 16, weight: .bold))
                         .foregroundColor(palette.accent)
+                } else {
+                    Text("›")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(palette.accent)
                 }
             }
             .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 12).fill(palette.card))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

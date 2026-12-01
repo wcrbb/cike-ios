@@ -142,18 +142,21 @@ struct TimelineView: View {
 
     // MARK: - 顶部栏与状态行
     private var topBar: some View {
-        HStack {
+        HStack(spacing: 10) {
             Button {
                 vm.navigate(.menu)
             } label: {
                 Text("☰")
-                    .font(.system(size: 21, weight: .bold))
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundColor(palette.ink)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 36, height: 36)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(palette.card))
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
             Text(vm.db.notebookName(vm.prefs.notebookId))
-                .font(.system(size: 18, weight: .bold))
+                .font(.system(size: 19, weight: .bold))
                 .foregroundColor(palette.ink)
 
             Spacer()
@@ -162,15 +165,18 @@ struct TimelineView: View {
                 vm.cycleTheme()
             } label: {
                 Text("主题")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .bold))
                     .foregroundColor(palette.accent)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 14)
+                    .frame(height: 34)
                     .background(RoundedRectangle(cornerRadius: 9).fill(palette.soft))
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
     }
 
     private var syncStatusRow: some View {
@@ -185,7 +191,8 @@ struct TimelineView: View {
                 Spacer()
             }
             .padding(.horizontal, 16)
-            .padding(.bottom, 6)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

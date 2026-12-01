@@ -23,12 +23,11 @@ targets:
       - path: MomentIOS
         excludes:
           - "Info.plist"
-    info:
-      path: MomentIOS/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.moment.app
         PRODUCT_NAME: Moment
+        GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: MomentIOS/Info.plist
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO

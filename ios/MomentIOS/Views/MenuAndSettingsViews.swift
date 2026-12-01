@@ -3,38 +3,86 @@ import UIKit
 import AVKit
 import UniformTypeIdentifiers
 
-// MARK: - 统一顶部导航骨架（与安卓 SubPage.java 返回层级严格一致）
+// MARK: - 苹果原生整行可点样式（100% 满宽触控热区 + 按下高亮反馈，彻底消除点击空白处无反应）
+struct FullRowButtonStyle: ButtonStyle {
+    let normalBg: Color
+    let pressedBg: Color
+    let cornerRadius: CGFloat
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .fill(configuration.isPressed ? pressedBg : normalBg)
+            )
+            .contentShape(Rectangle())
+    }
+}
+
+// MARK: - 统一顶部导航骨架
 struct SubPageScaffold<Content: View>: View {
     let title: String
     let palette: ThemePalette
+    var trailingTitle: String? = nil
+    var onTrailing: (() -> Void)? = nil
     let onBack: () -> Void
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
                 Button(action: onBack) {
-                    Text("‹")
-                        .font(.system(size: 26, weight: .medium))
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(palette.ink)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 38, height: 38)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.card))
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+
                 Text(title)
-                    .font(.system(size: 17, weight: .bold))
+                    .font(.system(size: 18, weight: .bold))
                     .foregroundColor(palette.ink)
+
                 Spacer()
+
+                if let tTitle = trailingTitle, let tAct = onTrailing {
+                    Button(action: tAct) {
+                        Text(tTitle)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .frame(height: 34)
+                            .background(RoundedRectangle(cornerRadius: 9).fill(palette.accent))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     content()
                 }
-                .padding(16)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 32)
             }
         }
         .background(palette.bg.ignoresSafeArea())
+        .gesture(
+            DragGesture(minimumDistance: 24, coordinateSpace: .local)
+                .onEnded { val in
+                    if val.startLocation.x < 36 && val.translation.width > 72 && abs(val.translation.height) < 90 {
+                        onBack()
+                    }
+                }
+        )
     }
 }
 
@@ -49,82 +97,112 @@ struct MenuNotebooksView: View {
     var palette: ThemePalette { vm.prefs.palette }
 
     var body: some View {
-        SubPageScaffold(title: "菜单", palette: palette, onBack: { vm.goBack() }) {
-            // 1. 我的资料（带头像置顶）
-            Button {
-                vm.navigate(.profile)
-            } label: {
-                HStack(spacing: 12) {
-                    AvatarCircleView(base64: vm.prefs.avatar, seed: vm.prefs.deviceId, label: vm.prefs.deviceName, size: 46)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("我的资料")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundColor(palette.ink)
-                        Text("\(vm.prefs.deviceName) · 点此换头像或改名")
-                            .font(.system(size: 12))
-                            .foregroundColor(palette.muted)
-                    }
-                    Spacer()
-                    Text("›").foregroundColor(palette.muted)
-                }
-                .padding(14)
-                .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
-            }
-            .buttonStyle(.plain)
+        SubPageScaffold(
+            title: "菜单",
+            palette: palette,
+            trailingTitle: "＋ 新建",
+            onTrailing: {
+                newNbName = ""
+                showNewNb = true
+            },
+            onBack: { vm.goBack() }
+        ) {
+            Text("功能")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundColor(palette.accent)
+                .padding(.leading, 4)
 
-            // 2. 设置 & 3. 暂弃箱
+            // 1. 我的资料 + 2. 设置 + 3. 暂弃箱（每一行均为独立 100% 满宽整行按钮）
             VStack(spacing: 0) {
-                menuRow(title: "设置", subtitle: "设备管理、同步、外观、备份、隐私") {
+                Button {
+                    vm.navigate(.profile)
+                } label: {
+                    HStack(spacing: 12) {
+                        AvatarCircleView(base64: vm.prefs.avatar, seed: vm.prefs.deviceId, label: vm.prefs.deviceName, size: 46)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(vm.prefs.deviceName)
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundColor(palette.ink)
+                            Text("我的资料 · 点这里换头像或改名")
+                                .font(.system(size: 12))
+                                .foregroundColor(palette.muted)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(palette.accent)
+                    }
+                    .padding(.horizontal, 15)
+                    .padding(.vertical, 14)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(FullRowButtonStyle(normalBg: palette.card, pressedBg: palette.line.opacity(0.6), cornerRadius: 0))
+
+                Divider().padding(.leading, 15)
+
+                menuRow(title: "设置", subtitle: "设备管理、地点、同步、外观、备份、隐私") {
                     vm.navigate(.settings)
                 }
-                Divider().padding(.leading, 14)
-                menuRow(title: "暂弃箱", subtitle: "共 \(vm.db.trashCount()) 条可恢复记录") {
+
+                Divider().padding(.leading, 15)
+
+                menuRow(title: "暂弃箱", subtitle: "已删除的记录（当前 \(vm.db.trashCount()) 条），可恢复或清空") {
                     vm.navigate(.recycle)
                 }
             }
-            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
 
             // 4. 本子分类
-            HStack {
+            VStack(alignment: .leading, spacing: 4) {
                 Text("本子")
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(palette.accent)
+                Text("本子只是分类，里面的记录按时间往后追加。")
+                    .font(.system(size: 12))
                     .foregroundColor(palette.muted)
-                Spacer()
-                Button("＋ 新建本子") {
-                    newNbName = ""
-                    showNewNb = true
-                }
-                .font(.system(size: 13, weight: .bold))
-                .foregroundColor(palette.accent)
             }
+            .padding(.leading, 4)
             .padding(.top, 4)
 
-            VStack(spacing: 8) {
+            VStack(spacing: 9) {
                 ForEach(vm.notebooks) { nb in
                     let active = (nb.id == vm.prefs.notebookId)
-                    HStack {
+                    let cnt = vm.db.entries(notebookId: nb.id, limit: 10000).count
+                    HStack(spacing: 8) {
                         Button {
                             vm.prefs.notebookId = nb.id
                             vm.goTimelineReset()
                         } label: {
                             HStack {
-                                Text(nb.name)
-                                    .font(.system(size: 15, weight: active ? .bold : .medium))
-                                    .foregroundColor(active ? palette.accent : palette.ink)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(nb.name)
+                                        .font(.system(size: 16, weight: .bold))
+                                        .foregroundColor(palette.ink)
+                                    Text("\(cnt) 条记录")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(palette.muted)
+                                }
                                 Spacer()
                                 if active {
-                                    Text("当前").font(.system(size: 12, weight: .bold)).foregroundColor(palette.accent)
+                                    Text("当前")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundColor(palette.accent)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(RoundedRectangle(cornerRadius: 8).fill(palette.soft))
                                 }
                             }
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 13)
+                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-
-                        if nb.id != MomentConst.DEFAULT_NOTEBOOK {
-                            Menu {
-                                Button("重命名") {
-                                    renameInput = nb.name
-                                    editingNb = nb
-                                }
+                        .buttonStyle(FullRowButtonStyle(normalBg: palette.card, pressedBg: palette.line.opacity(0.6), cornerRadius: 14))
+                        .contextMenu {
+                            Button("重命名") {
+                                renameInput = nb.name
+                                editingNb = nb
+                            }
+                            if nb.id != MomentConst.DEFAULT_NOTEBOOK {
                                 Button("删除本子", role: .destructive) {
                                     vm.db.deleteNotebook(nb.id)
                                     if vm.prefs.notebookId == nb.id {
@@ -132,18 +210,16 @@ struct MenuNotebooksView: View {
                                     }
                                     vm.reloadAll()
                                 }
-                            } label: {
-                                Text("•••")
-                                    .font(.system(size: 14, weight: .bold))
-                                    .foregroundColor(palette.muted)
-                                    .padding(.horizontal, 6)
                             }
                         }
                     }
-                    .padding(14)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(active ? palette.soft : palette.card))
                 }
             }
+
+            Text("长按本子可以重命名或删除（默认本子不能删）。")
+                .font(.system(size: 12))
+                .foregroundColor(palette.muted)
+                .padding(.leading, 4)
         }
         .alert("新建本子", isPresented: $showNewNb) {
             TextField("本子名称", text: $newNbName)
@@ -154,7 +230,7 @@ struct MenuNotebooksView: View {
                 let nb = NotebookItem(id: UUID().uuidString.lowercased(), name: s, createdAt: MomentPayload.nowMs())
                 vm.db.addNotebook(nb)
                 vm.prefs.notebookId = nb.id
-                vm.reloadAll()
+                vm.goTimelineReset()
             }
         }
         .alert("重命名本子", isPresented: Binding(get: { editingNb != nil }, set: { if !$0 { editingNb = nil } })) {
@@ -177,15 +253,19 @@ struct MenuNotebooksView: View {
         Button(action: action) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.system(size: 15, weight: .semibold)).foregroundColor(palette.ink)
+                    Text(title).font(.system(size: 15, weight: .bold)).foregroundColor(palette.ink)
                     Text(subtitle).font(.system(size: 12)).foregroundColor(palette.muted)
                 }
                 Spacer()
-                Text("›").foregroundColor(palette.muted)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(palette.accent)
             }
-            .padding(14)
+            .padding(.horizontal, 15)
+            .padding(.vertical, 14)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(FullRowButtonStyle(normalBg: palette.card, pressedBg: palette.line.opacity(0.6), cornerRadius: 0))
     }
 }
 
@@ -422,18 +502,18 @@ struct SettingsHomeView: View {
         SubPageScaffold(title: "设置", palette: palette, onBack: { vm.goBack() }) {
             VStack(spacing: 0) {
                 subRow("设备管理", "主手机、添加设备、加入群、设备明细") { vm.navigate(.subDevices) }
-                Divider().padding(.leading, 14)
+                Divider().padding(.leading, 15)
                 subRow("高德地点服务", vm.prefs.hasAmapKey ? "已配置 Key" : "填写 API Key 解析村镇地名") { vm.navigate(.subAmap) }
-                Divider().padding(.leading, 14)
+                Divider().padding(.leading, 15)
                 subRow("设备同步", vm.prefs.autoSync ? "自动同步已开启（\(vm.prefs.syncIntervalSec) 秒）" : "仅手动同步") { vm.navigate(.subSync) }
-                Divider().padding(.leading, 14)
+                Divider().padding(.leading, 15)
                 subRow("外观", MomentTheme.palette(vm.prefs.themeIndex).name) { vm.navigate(.subAppearance) }
-                Divider().padding(.leading, 14)
+                Divider().padding(.leading, 15)
                 subRow("数据备份", vm.prefs.autoExternalBackup ? "防掉签自动双备份已开启" : "导出 / 导入 .zip 备份包") { vm.navigate(.subBackup) }
-                Divider().padding(.leading, 14)
+                Divider().padding(.leading, 15)
                 subRow("隐私", vm.prefs.isLockedEnabled ? "4 位 PIN 锁已启用" : "应用锁 PIN 与导出提醒") { vm.navigate(.subPrivacy) }
             }
-            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
 
             // 底部三块直显（换手机怎么搬 / 关于 / 版本）
             VStack(alignment: .leading, spacing: 6) {
@@ -475,12 +555,15 @@ struct SettingsHomeView: View {
                             .foregroundColor(palette.muted)
                     }
                     Spacer()
-                    Text("›").foregroundColor(palette.muted)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(palette.accent)
                 }
-                .padding(14)
-                .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+                .padding(.horizontal, 15)
+                .padding(.vertical, 14)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(FullRowButtonStyle(normalBg: palette.card, pressedBg: palette.line.opacity(0.6), cornerRadius: 14))
         }
     }
 
@@ -488,15 +571,19 @@ struct SettingsHomeView: View {
         Button(action: action) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.system(size: 15, weight: .semibold)).foregroundColor(palette.ink)
+                    Text(title).font(.system(size: 15, weight: .bold)).foregroundColor(palette.ink)
                     Text(sub).font(.system(size: 12)).foregroundColor(palette.muted)
                 }
                 Spacer()
-                Text("›").foregroundColor(palette.muted)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(palette.accent)
             }
-            .padding(14)
+            .padding(.horizontal, 15)
+            .padding(.vertical, 14)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(FullRowButtonStyle(normalBg: palette.card, pressedBg: palette.line.opacity(0.6), cornerRadius: 0))
     }
 }
 
@@ -935,9 +1022,9 @@ struct AppearanceSubView: View {
                         }
                     }
                     .padding(14)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(palette.card))
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(FullRowButtonStyle(normalBg: palette.card, pressedBg: palette.line.opacity(0.6), cornerRadius: 12))
             }
 
             Button {

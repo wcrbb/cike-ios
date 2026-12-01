@@ -26,6 +26,8 @@ jobs:
           fi
           cd ios
           xcodegen generate
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" MomentIOS/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :UILaunchScreen" MomentIOS/Info.plist
 
       - name: Build Unsigned Release .app for iPhone / iPad
         run: |
@@ -50,6 +52,8 @@ jobs:
 
       - name: Package Payload into 此刻-iOS-v2.2.ipa (Ready for 全能签)
         run: |
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" ios/build/Build/Products/Release-iphoneos/Moment.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :UILaunchStoryboardName" ios/build/Build/Products/Release-iphoneos/Moment.app/Info.plist
           mkdir -p dist/Payload
           cp -R ios/build/Build/Products/Release-iphoneos/Moment.app dist/Payload/
           cd dist

@@ -327,18 +327,21 @@ struct EditorView: View {
 
     // MARK: - 顶部栏与权限入口
     private var topBar: some View {
-        HStack {
+        HStack(spacing: 10) {
             Button {
                 vm.goBack()
             } label: {
                 Text("‹")
-                    .font(.system(size: 26, weight: .medium))
+                    .font(.system(size: 22, weight: .medium))
                     .foregroundColor(palette.ink)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 36, height: 36)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(palette.card))
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
             Text(isEditingExisting ? "修改这一条" : "新的一条")
-                .font(.system(size: 17, weight: .bold))
+                .font(.system(size: 19, weight: .bold))
                 .foregroundColor(palette.ink)
 
             Spacer()
@@ -350,12 +353,15 @@ struct EditorView: View {
                     .font(.system(size: 14, weight: .bold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 18)
-                    .padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(palette.accent))
+                    .frame(height: 34)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(palette.accent))
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
     }
 
     private var visibilityEntryRow: some View {
@@ -370,11 +376,12 @@ struct EditorView: View {
                 Text(draftVisibilityLabel)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(palette.accent)
-                Text("›").foregroundColor(palette.muted)
+                Text("›").foregroundColor(palette.accent)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
             .background(RoundedRectangle(cornerRadius: 12).fill(palette.card))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -391,11 +398,12 @@ struct EditorView: View {
                 Text(draftEditLabel)
                     .font(.system(size: 13))
                     .foregroundColor(palette.muted)
-                Text("›").foregroundColor(palette.muted)
+                Text("›").foregroundColor(palette.accent)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
             .background(RoundedRectangle(cornerRadius: 12).fill(palette.card))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
