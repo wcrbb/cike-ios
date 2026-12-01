@@ -94,10 +94,10 @@ final class SyncEngine: ObservableObject {
         let pub = MomentCrypto.identity().publicKey
         var d = db.device(id) ?? DeviceItem(
             id: id,
-            joinedAt: MomentPayload.nowMs(),
             pubKey: MomentCrypto.encodePublicKey(pub),
             fingerprint: MomentCrypto.fingerprint(pub),
             status: MomentConst.DEV_ACTIVE,
+            joinedAt: MomentPayload.nowMs(),
             isAdmin: prefs.isAdmin ? 1 : 0
         )
         d.name = prefs.deviceName
