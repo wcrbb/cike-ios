@@ -136,6 +136,10 @@ def main():
     with open(os.path.join(HERE, 'MomentIOS', 'Resources', 'Assets.xcassets', 'Contents.json'), 'w', encoding='utf-8') as f:
         json.dump({"info": {"author": "xcode", "version": 1}}, f, indent=2)
 
+    # 同时输出散装主图标文件（确保全能签解析与桌面显示 100% 命中紫色表盘主图标）
+    for suffix, sz in (('@2x.png', 120), ('@3x.png', 180), ('@2x~ipad.png', 167)):
+        write_rgb_png(os.path.join(ALT_DIR, 'AppIcon' + suffix), sz, draw_b_fullbleed(sz))
+
     # 五套可切换桌面图标（AppIconC1..AppIconC5）
     concepts = [
         ('AppIconC1', android_icons.c1_fold, [46, 74, 125]),
