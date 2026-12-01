@@ -1,0 +1,1410 @@
+import SwiftUI
+import UIKit
+import AVKit
+import UniformTypeIdentifiers
+
+// MARK: - 统一顶部导航骨架（与安卓 SubPage.java 返回层级严格一致）
+struct SubPageScaffold<Content: View>: View {
+    let title: String
+    let palette: ThemePalette
+    let onBack: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button(action: onBack) {
+                    Text("‹")
+                        .font(.system(size: 26, weight: .medium))
+                        .foregroundColor(palette.ink)
+                        .frame(width: 40, height: 40)
+                }
+                Text(title)
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundColor(palette.ink)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    content()
+                }
+                .padding(16)
+            }
+        }
+        .background(palette.bg.ignoresSafeArea())
+    }
+}
+
+// MARK: - ☰ 菜单页（v9 固定四段：我的资料 → 设置 → 暂弃箱 → 本子）
+struct MenuNotebooksView: View {
+    @ObservedObject var vm: AppViewModel
+    @State private var showNewNb = false
+    @State private var newNbName = ""
+    @State private var editingNb: NotebookItem? = nil
+    @State private var renameInput = ""
+
+    var palette: ThemePalette { vm.prefs.palette }
+
+    var body: some View {
+        SubPageScaffold(title: "菜单", palette: palette, onBack: { vm.goBack() }) {
+            // 1. 我的资料（带头像置顶）
+            Button {
+                vm.navigate(.profile)
+            } label: {
+                HStack(spacing: 12) {
+                    AvatarCircleView(base64: vm.prefs.avatar, seed: vm.prefs.deviceId, label: vm.prefs.deviceName, size: 46)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("我的资料")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(palette.ink)
+                        Text("\(vm.prefs.deviceName) · 点此换头像或改名")
+                            .font(.system(size: 12))
+                            .foregroundColor(palette.muted)
+                    }
+                    Spacer()
+                    Text("›").foregroundColor(palette.muted)
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+            }
+            .buttonStyle(.plain)
+
+            // 2. 设置 & 3. 暂弃箱
+            VStack(spacing: 0) {
+                menuRow(title: "设置", subtitle: "设备管理、同步、外观、备份、隐私") {
+                    vm.navigate(.settings)
+                }
+                Divider().padding(.leading, 14)
+                menuRow(title: "暂弃箱", subtitle: "共 \(vm.db.trashCount()) 条可恢复记录") {
+                    vm.navigate(.recycle)
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+
+            // 4. 本子分类
+            HStack {
+                Text("本子")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(palette.muted)
+                Spacer()
+                Button("＋ 新建本子") {
+                    newNbName = ""
+                    showNewNb = true
+                }
+                .font(.system(size: 13, weight: .bold))
+                .foregroundColor(palette.accent)
+            }
+            .padding(.top, 4)
+
+            VStack(spacing: 8) {
+                ForEach(vm.notebooks) { nb in
+                    let active = (nb.id == vm.prefs.notebookId)
+                    HStack {
+                        Button {
+                            vm.prefs.notebookId = nb.id
+                            vm.goTimelineReset()
+                        } label: {
+                            HStack {
+                                Text(nb.name)
+                                    .font(.system(size: 15, weight: active ? .bold : .medium))
+                                    .foregroundColor(active ? palette.accent : palette.ink)
+                                Spacer()
+                                if active {
+                                    Text("当前").font(.system(size: 12, weight: .bold)).foregroundColor(palette.accent)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+
+                        if nb.id != MomentConst.DEFAULT_NOTEBOOK {
+                            Menu {
+                                Button("重命名") {
+                                    renameInput = nb.name
+                                    editingNb = nb
+                                }
+                                Button("删除本子", role: .destructive) {
+                                    vm.db.deleteNotebook(nb.id)
+                                    if vm.prefs.notebookId == nb.id {
+                                        vm.prefs.notebookId = MomentConst.DEFAULT_NOTEBOOK
+                                    }
+                                    vm.reloadAll()
+                                }
+                            } label: {
+                                Text("•••")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundColor(palette.muted)
+                                    .padding(.horizontal, 6)
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(active ? palette.soft : palette.card))
+                }
+            }
+        }
+        .alert("新建本子", isPresented: $showNewNb) {
+            TextField("本子名称", text: $newNbName)
+            Button("取消", role: .cancel) {}
+            Button("创建") {
+                let s = newNbName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !s.isEmpty else { return }
+                let nb = NotebookItem(id: UUID().uuidString.lowercased(), name: s, createdAt: MomentPayload.nowMs())
+                vm.db.addNotebook(nb)
+                vm.prefs.notebookId = nb.id
+                vm.reloadAll()
+            }
+        }
+        .alert("重命名本子", isPresented: Binding(get: { editingNb != nil }, set: { if !$0 { editingNb = nil } })) {
+            TextField("新名称", text: $renameInput)
+            Button("取消", role: .cancel) { editingNb = nil }
+            Button("保存") {
+                if let nb = editingNb {
+                    let s = renameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !s.isEmpty {
+                        vm.db.renameNotebook(nb.id, s)
+                        vm.reloadAll()
+                    }
+                }
+                editingNb = nil
+            }
+        }
+    }
+
+    private func menuRow(title: String, subtitle: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.system(size: 15, weight: .semibold)).foregroundColor(palette.ink)
+                    Text(subtitle).font(.system(size: 12)).foregroundColor(palette.muted)
+                }
+                Spacer()
+                Text("›").foregroundColor(palette.muted)
+            }
+            .padding(14)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - 我的资料页（上传头像 / 拍照 / 恢复默认 / 改名）
+struct ProfileView: View {
+    @ObservedObject var vm: AppViewModel
+    @State private var nameInput: String = ""
+    @State private var showPhotoLibrary = false
+    @State private var showCamera = false
+
+    var palette: ThemePalette { vm.prefs.palette }
+
+    var body: some View {
+        SubPageScaffold(title: "我的资料", palette: palette, onBack: { vm.goBack() }) {
+            VStack(spacing: 14) {
+                AvatarCircleView(base64: vm.prefs.avatar, seed: vm.prefs.deviceId, label: vm.prefs.deviceName, size: 84)
+
+                HStack(spacing: 10) {
+                    Button("从相册选") {
+                        vm.markTransientLeave()
+                        showPhotoLibrary = true
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(palette.soft))
+                    .foregroundColor(palette.accent)
+
+                    Button("拍一张") {
+                        vm.markTransientLeave()
+                        showCamera = true
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(palette.soft))
+                    .foregroundColor(palette.accent)
+
+                    if !vm.prefs.avatar.isEmpty {
+                        Button("恢复默认") {
+                            vm.prefs.avatar = ""
+                            vm.prefs.bumpProfileRev()
+                            vm.profileChanged()
+                            vm.showToast("已恢复默认字母头像")
+                        }
+                        .font(.system(size: 13))
+                        .foregroundColor(palette.muted)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(20)
+            .background(RoundedRectangle(cornerRadius: 16).fill(palette.card))
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("这台设备的名字")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(palette.muted)
+                TextField("设备名字", text: $nameInput)
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(palette.bg))
+                Button {
+                    let s = nameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !s.isEmpty else { return }
+                    if s != vm.prefs.deviceName {
+                        vm.prefs.deviceName = s
+                        vm.prefs.bumpProfileRev()
+                        vm.profileChanged()
+                    }
+                    vm.showToast("名字已保存")
+                } label: {
+                    Text("保存名字")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.accent))
+                }
+            }
+            .padding(16)
+            .background(RoundedRectangle(cornerRadius: 16).fill(palette.card))
+        }
+        .onAppear { nameInput = vm.prefs.deviceName }
+        .sheet(isPresented: $showPhotoLibrary) {
+            SingleImagePicker(sourceType: .photoLibrary) { img in
+                applyAvatarImage(img)
+            }
+        }
+        .fullScreenCover(isPresented: $showCamera) {
+            SingleImagePicker(sourceType: .camera) { img in
+                applyAvatarImage(img)
+            }
+            .ignoresSafeArea()
+        }
+    }
+
+    private func applyAvatarImage(_ img: UIImage?) {
+        guard let img = img else { return }
+        let b64 = MediaStore.makeAvatarBase64(img)
+        guard !b64.isEmpty else { return }
+        vm.prefs.avatar = b64
+        vm.prefs.bumpProfileRev()
+        vm.profileChanged()
+        vm.showToast("头像已更新，同步后其它设备即时生效")
+    }
+}
+
+struct SingleImagePicker: UIViewControllerRepresentable {
+    let sourceType: UIImagePickerController.SourceType
+    let onPicked: (UIImage?) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let p = UIImagePickerController()
+        p.sourceType = UIImagePickerController.isSourceTypeAvailable(sourceType) ? sourceType : .photoLibrary
+        p.allowsEditing = true
+        p.delegate = context.coordinator
+        return p
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let parent: SingleImagePicker
+        init(_ parent: SingleImagePicker) { self.parent = parent }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            parent.dismiss()
+            parent.onPicked(nil)
+        }
+
+        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            parent.dismiss()
+            let img = (info[.editedImage] as? UIImage) ?? (info[.originalImage] as? UIImage)
+            parent.onPicked(img)
+        }
+    }
+}
+
+// MARK: - 暂弃箱页
+struct RecycleBinView: View {
+    @ObservedObject var vm: AppViewModel
+    @State private var confirmClearAll = false
+    @State private var confirmPurgeItem: EntryItem? = nil
+
+    var palette: ThemePalette { vm.prefs.palette }
+
+    var body: some View {
+        let items = vm.db.deletedOwnEntries()
+        SubPageScaffold(title: "暂弃箱", palette: palette, onBack: { vm.goBack() }) {
+            if !items.isEmpty {
+                HStack {
+                    Text("共 \(items.count) 条 · 恢复可回到原时间轴位置")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.muted)
+                    Spacer()
+                    Button("清空暂弃箱") { confirmClearAll = true }
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(palette.danger)
+                }
+            }
+
+            if items.isEmpty {
+                Text("暂弃箱是空的。")
+                    .font(.system(size: 14))
+                    .foregroundColor(palette.muted)
+                    .frame(maxWidth: .infinity)
+                    .padding(32)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+            } else {
+                ForEach(items) { e in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(MomentFmt.full(e.createdAt))
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(palette.muted)
+                        if !RichText.strip(e.text).isEmpty {
+                            Text(RichText.attributedString(e.text, palette: palette, fontSize: 14))
+                                .lineLimit(4)
+                        }
+                        if !e.atts.isEmpty {
+                            Text("含 \(e.atts.count) 个媒体附件")
+                                .font(.system(size: 12))
+                                .foregroundColor(palette.muted)
+                        }
+                        HStack(spacing: 10) {
+                            Button("恢复") { vm.restoreFromTrash(e) }
+                                .font(.system(size: 13, weight: .bold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(palette.soft))
+                                .foregroundColor(palette.accent)
+
+                            Button("彻底删除") { confirmPurgeItem = e }
+                                .font(.system(size: 13, weight: .bold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(palette.bg))
+                                .foregroundColor(palette.danger)
+                        }
+                        .padding(.top, 4)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+                }
+            }
+        }
+        .alert("清空暂弃箱？", isPresented: $confirmClearAll) {
+            Button("取消", role: .cancel) {}
+            Button("清空", role: .destructive) { vm.purgeAllTrash() }
+        } message: {
+            Text("将永久删除所有暂弃箱记录及其语音、照片、视频原文件，无法恢复。")
+        }
+        .alert("彻底删除这条记录？", isPresented: Binding(get: { confirmPurgeItem != nil }, set: { if !$0 { confirmPurgeItem = nil } })) {
+            Button("取消", role: .cancel) { confirmPurgeItem = nil }
+            Button("彻底删除", role: .destructive) {
+                if let item = confirmPurgeItem { vm.purgeEntryForever(item) }
+                confirmPurgeItem = nil
+            }
+        } message: {
+            Text("原文件会一并删除，无法恢复。")
+        }
+    }
+}
+
+// MARK: - 设置首页（6 个子页入口 + 底部 3 块直显，与安卓 v9 完全一致）
+struct SettingsHomeView: View {
+    @ObservedObject var vm: AppViewModel
+    var palette: ThemePalette { vm.prefs.palette }
+
+    var body: some View {
+        SubPageScaffold(title: "设置", palette: palette, onBack: { vm.goBack() }) {
+            VStack(spacing: 0) {
+                subRow("设备管理", "主手机、添加设备、加入群、设备明细") { vm.navigate(.subDevices) }
+                Divider().padding(.leading, 14)
+                subRow("高德地点服务", vm.prefs.hasAmapKey ? "已配置 Key" : "填写 API Key 解析村镇地名") { vm.navigate(.subAmap) }
+                Divider().padding(.leading, 14)
+                subRow("设备同步", vm.prefs.autoSync ? "自动同步已开启（\(vm.prefs.syncIntervalSec) 秒）" : "仅手动同步") { vm.navigate(.subSync) }
+                Divider().padding(.leading, 14)
+                subRow("外观", MomentTheme.palette(vm.prefs.themeIndex).name) { vm.navigate(.subAppearance) }
+                Divider().padding(.leading, 14)
+                subRow("数据备份", vm.prefs.autoExternalBackup ? "防掉签自动双备份已开启" : "导出 / 导入 .zip 备份包") { vm.navigate(.subBackup) }
+                Divider().padding(.leading, 14)
+                subRow("隐私", vm.prefs.isLockedEnabled ? "4 位 PIN 锁已启用" : "应用锁 PIN 与导出提醒") { vm.navigate(.subPrivacy) }
+            }
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+
+            // 底部三块直显（换手机怎么搬 / 关于 / 版本）
+            VStack(alignment: .leading, spacing: 6) {
+                Text("换手机 / 跨安卓苹果怎么搬")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(palette.ink)
+                Text("在旧手机「数据备份」导出一个 .zip 备份包，发到新手机（安卓和 iPhone 完全通用）点「导入备份」，文字、时间戳、本子、原图原视频与头像全部还原。使用全能签建议同时开启「防掉签自动双备份」。")
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.muted)
+                    .lineSpacing(3)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("关于「此刻」")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(palette.ink)
+                Text("本机优先的私人时间轴。无账号、无广告、无第三方追踪；私密记录永不离开本机，同 WiFi 下端到端加密同步。")
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.muted)
+                    .lineSpacing(3)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+
+            Button {
+                vm.navigate(.about)
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("版本与更新记录")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(palette.ink)
+                        Text("此刻 iOS v2.2（与安卓 v2.2 协议同步）")
+                            .font(.system(size: 12))
+                            .foregroundColor(palette.muted)
+                    }
+                    Spacer()
+                    Text("›").foregroundColor(palette.muted)
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func subRow(_ title: String, _ sub: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.system(size: 15, weight: .semibold)).foregroundColor(palette.ink)
+                    Text(sub).font(.system(size: 12)).foregroundColor(palette.muted)
+                }
+                Spacer()
+                Text("›").foregroundColor(palette.muted)
+            }
+            .padding(14)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - 子页 1：设备管理
+struct DevicesSubView: View {
+    @ObservedObject var vm: AppViewModel
+    @ObservedObject var sync = SyncEngine.shared
+
+    @State private var showJoinDialog = false
+    @State private var joinIpInput = ""
+    @State private var joinCodeInput = ""
+    @State private var manualIpText = ""
+    @State private var showTakeOver = false
+    @State private var takeOverInput = ""
+
+    var palette: ThemePalette { vm.prefs.palette }
+
+    var body: some View {
+        SubPageScaffold(title: "设备管理", palette: palette, onBack: { vm.goBack() }) {
+            // 主手机状态卡
+            VStack(alignment: .leading, spacing: 10) {
+                Text("主手机（群管理员）")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(palette.muted)
+
+                if vm.prefs.isAdmin {
+                    Text("当前这台 iPhone 是主手机")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(palette.accent)
+                    if !vm.prefs.transferCode.isEmpty {
+                        Text("管理员转移恢复码：\(vm.prefs.transferCode)")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(palette.ink)
+                    }
+                } else if vm.prefs.hasAdmin {
+                    Text("当前主手机：\(vm.deviceName(vm.prefs.adminId))")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(palette.ink)
+                    Button("用恢复码接管主手机") {
+                        takeOverInput = ""
+                        showTakeOver = true
+                    }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(palette.accent)
+                } else {
+                    Text("尚未指定主手机。若已有安卓平板作为主手机，点下方「加入这个群」配对即可；或将本机设为主手机。")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.muted)
+                    Button("将这台设备设为主手机") {
+                        vm.claimAdmin()
+                    }
+                    .font(.system(size: 13, weight: .bold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(palette.accent))
+                    .foregroundColor(.white)
+                }
+
+                if let wifi = sync.localWiFiInfo() {
+                    Text("本机局域网 IP：\(wifi.ip)")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.muted)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+
+            // 配对操作区
+            VStack(alignment: .leading, spacing: 10) {
+                if vm.prefs.isAdmin {
+                    if let code = sync.activePairCode {
+                        Text("配对码：\(code)")
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundColor(palette.accent)
+                        Text("在另一台设备点「加入这个群」输入此 6 位码，随后核对双方显示的 6 位安全码。")
+                            .font(.system(size: 12))
+                            .foregroundColor(palette.muted)
+                        Button("取消等待") { sync.cancelPair() }
+                            .font(.system(size: 13))
+                            .foregroundColor(palette.danger)
+                    } else {
+                        Button {
+                            _ = sync.beginPair()
+                        } label: {
+                            Text("＋  添加设备进来（生成 6 位配对码）")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(RoundedRectangle(cornerRadius: 10).fill(palette.accent))
+                        }
+                    }
+                }
+
+                Button {
+                    if let p = sync.discoveredPeers.first(where: { $0.pairing }) ?? sync.discoveredPeers.first {
+                        joinIpInput = p.ip
+                    } else {
+                        joinIpInput = vm.prefs.manualIp
+                    }
+                    joinCodeInput = ""
+                    showJoinDialog = true
+                } label: {
+                    Text("加入这个群（连主手机配对）")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(palette.accent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.soft))
+                }
+
+                if !sync.discoveredPeers.isEmpty {
+                    Text("同一 WiFi 已发现：\(sync.discoveredPeers.map { "\($0.name)(\($0.ip))" }.joined(separator: "、"))")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.muted)
+                }
+            }
+            .padding(14)
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+
+            // 手动填对方 IP（路由器隔离广播时兜底）
+            VStack(alignment: .leading, spacing: 8) {
+                Text("手动填对方 IP（自动发现正常时留空即可）")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(palette.muted)
+                HStack {
+                    TextField("例如 192.168.1.105", text: $manualIpText)
+                        .keyboardType(.numbersAndPunctuation)
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 9).fill(palette.bg))
+                    Button("保存") {
+                        vm.prefs.manualIp = manualIpText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        vm.showToast(vm.prefs.manualIp.isEmpty ? "已清空手动 IP" : "已保存手动 IP")
+                    }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(palette.accent)
+                }
+            }
+            .padding(14)
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+
+            // 设备明细列表
+            Text("群内设备明细（\(vm.devices.count) 台）")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundColor(palette.muted)
+
+            ForEach(vm.devices) { d in
+                HStack(spacing: 12) {
+                    AvatarCircleView(base64: d.avatar, seed: d.id, label: d.name, size: 38)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(d.name + (d.id == vm.prefs.deviceId ? "（本机）" : ""))
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(palette.ink)
+                            if d.id == vm.prefs.adminId {
+                                Text("主手机")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(palette.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(palette.soft))
+                            }
+                        }
+                        Text("\(d.model)  ·  \(d.fingerprint)")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.muted)
+                    }
+                    Spacer()
+                    if vm.prefs.isAdmin && d.id != vm.prefs.deviceId {
+                        Button("移除") {
+                            vm.removeMemberDevice(d.id)
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(palette.danger)
+                    }
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+            }
+        }
+        .onAppear {
+            manualIpText = vm.prefs.manualIp
+            sync.sendBeacon()
+        }
+        .sheet(isPresented: $showJoinDialog) {
+            NavigationView {
+                Form {
+                    if !sync.discoveredPeers.isEmpty {
+                        Section("点选已发现的主手机") {
+                            ForEach(sync.discoveredPeers) { p in
+                                Button("\(p.name)（\(p.ip)）") {
+                                    joinIpInput = p.ip
+                                }
+                            }
+                        }
+                    }
+                    Section("主手机 IP 与 6 位配对码") {
+                        TextField("主手机 IP 地址（如 192.168.1.10）", text: $joinIpInput)
+                            .keyboardType(.numbersAndPunctuation)
+                        TextField("主手机显示的 6 位配对码", text: $joinCodeInput)
+                            .keyboardType(.numberPad)
+                    }
+                }
+                .navigationTitle("加入这个群")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { showJoinDialog = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("连接配对") {
+                            let ip = joinIpInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let code = joinCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !ip.isEmpty, !code.isEmpty else { return }
+                            showJoinDialog = false
+                            vm.showToast("正在连接主手机，请在主手机上点确认…")
+                            sync.joinGroup(ip: ip, code: code) { _, msg in
+                                vm.reloadAll()
+                                vm.showToast(msg)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .alert("接管主手机", isPresented: $showTakeOver) {
+            TextField("输入 8 位管理员转移恢复码", text: $takeOverInput)
+            Button("取消", role: .cancel) {}
+            Button("确认接管") { _ = vm.takeOverAdmin(inputCode: takeOverInput) }
+        }
+    }
+}
+
+// MARK: - 子页 2：高德地点服务
+struct AmapSubView: View {
+    @ObservedObject var vm: AppViewModel
+    @State private var keyInput = ""
+    @State private var showPlain = false
+    @State private var testResult = ""
+
+    var palette: ThemePalette { vm.prefs.palette }
+
+    var body: some View {
+        SubPageScaffold(title: "高德地点服务", palette: palette, onBack: { vm.goBack() }) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("高德 Web 服务 API Key")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(palette.muted)
+                    Spacer()
+                    Button(showPlain ? "🙈 隐藏" : "👁 查看明文") {
+                        showPlain.toggle()
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(palette.accent)
+                }
+
+                if showPlain {
+                    TextField("粘贴高德 Web 服务 Key", text: $keyInput)
+                        .autocapitalization(.none)
+                        .padding(11)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.bg))
+                } else {
+                    SecureField("粘贴高德 Web 服务 Key", text: $keyInput)
+                        .padding(11)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.bg))
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        let k = keyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        vm.prefs.amapKey = k
+                        if !k.isEmpty {
+                            vm.sync.emitEvent(kind: MomentConst.EV_CONFIG, payload: ["apikey": k])
+                            vm.sync.kick(manual: true)
+                            GeoService.retryPendingGeocodes { vm.reloadAll() }
+                        }
+                        vm.showToast("高德 Key 已保存")
+                    } label: {
+                        Text("保存并下发群内")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(palette.accent))
+                    }
+
+                    Button {
+                        let k = keyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !k.isEmpty else {
+                            testResult = "请先填写 Key"
+                            return
+                        }
+                        testResult = "正在测试连接…"
+                        GeoService.resolvePlace(lat: 30.2741, lon: 120.1551, apiKey: k) { p in
+                            testResult = p != nil ? "✓ 连接成功（示例：\(p!)）" : "✕ 解析失败，请检查是否为「Web服务」类型 Key"
+                        }
+                    } label: {
+                        Text("测试连接")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(palette.accent)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(palette.soft))
+                    }
+                }
+
+                if !testResult.isEmpty {
+                    Text(testResult)
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.ink)
+                }
+            }
+            .padding(14)
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+
+            Text("说明：只用于把单次坐标转成村镇/街道文字地名，不显示经纬度与误差。配对后会自动收到主手机下发的同一个 Key；备份 zip 里刻意不含此 Key。")
+                .font(.system(size: 12))
+                .foregroundColor(palette.muted)
+                .lineSpacing(3)
+        }
+        .onAppear { keyInput = vm.prefs.amapKey }
+    }
+}
+
+// MARK: - 子页 3：设备同步
+struct SyncSubView: View {
+    @ObservedObject var vm: AppViewModel
+    @ObservedObject var sync = SyncEngine.shared
+    @State private var customSec = ""
+
+    var palette: ThemePalette { vm.prefs.palette }
+
+    var body: some View {
+        SubPageScaffold(title: "设备同步", palette: palette, onBack: { vm.goBack() }) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("当前状态：\(sync.statusText)")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(palette.ink)
+                if vm.prefs.lastSyncAt > 0 {
+                    Text("上次同步：\(MomentFmt.full(vm.prefs.lastSyncAt))")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.muted)
+                }
+                Button {
+                    sync.now()
+                } label: {
+                    Text("⟳  立即同步一次")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.accent))
+                }
+            }
+            .padding(14)
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle("前台自动同步（打开软件即刷）", isOn: Binding(
+                    get: { vm.prefs.autoSync },
+                    set: { val in
+                        vm.prefs.autoSync = val
+                        sync.restartAutoTimer()
+                    }
+                ))
+                .tint(palette.accent)
+
+                Text("自动同步间隔（当前：\(vm.prefs.syncIntervalSec) 秒）")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(palette.muted)
+
+                HStack(spacing: 8) {
+                    ForEach([5, 15, 30, 60, 300], id: \.self) { sec in
+                        Button(sec < 60 ? "\(sec)秒" : "\(sec / 60)分") {
+                            vm.prefs.syncIntervalSec = sec
+                            customSec = "\(sec)"
+                            sync.restartAutoTimer()
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(vm.prefs.syncIntervalSec == sec ? palette.accent : palette.soft))
+                        .foregroundColor(vm.prefs.syncIntervalSec == sec ? .white : palette.accent)
+                    }
+                }
+
+                HStack {
+                    TextField("自定义秒数（5～86400）", text: $customSec)
+                        .keyboardType(.numberPad)
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 9).fill(palette.bg))
+                    Button("应用") {
+                        if let v = Int(customSec), v >= 5 {
+                            vm.prefs.syncIntervalSec = min(86400, v)
+                            sync.restartAutoTimer()
+                            vm.showToast("同步间隔已设为 \(vm.prefs.syncIntervalSec) 秒")
+                        }
+                    }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(palette.accent)
+                }
+            }
+            .padding(14)
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+        }
+        .onAppear { customSec = "\(vm.prefs.syncIntervalSec)" }
+    }
+}
+
+// MARK: - 子页 4：外观（6 套主题与桌面图标切换）
+struct AppearanceSubView: View {
+    @ObservedObject var vm: AppViewModel
+    var palette: ThemePalette { vm.prefs.palette }
+
+    var body: some View {
+        SubPageScaffold(title: "外观", palette: palette, onBack: { vm.goBack() }) {
+            ForEach(MomentTheme.all, id: \.index) { item in
+                let selected = (vm.prefs.themeIndex == item.index)
+                Button {
+                    vm.prefs.themeIndex = item.index
+                    MomentTheme.syncAppIcon(item.index)
+                    vm.showToast("已切换到「\(item.name)」")
+                } label: {
+                    HStack(spacing: 12) {
+                        Circle()
+                            .fill(item.accent)
+                            .frame(width: 26, height: 26)
+                        Text(item.name)
+                            .font(.system(size: 15, weight: selected ? .bold : .medium))
+                            .foregroundColor(palette.ink)
+                        Spacer()
+                        if selected {
+                            Text("✓ 当前").font(.system(size: 13, weight: .bold)).foregroundColor(palette.accent)
+                        }
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(palette.card))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                vm.resetTheme()
+            } label: {
+                Text("恢复 B 时间轴默认外观")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(palette.accent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(palette.soft))
+            }
+        }
+    }
+}
+
+// MARK: - 子页 5：数据备份（含安卓互通 .zip 导出导入 + 全能签防掉签外部目录自动双备份）
+struct BackupSubView: View {
+    @ObservedObject var vm: AppViewModel
+    @State private var exportingURL: IdentifiableURL? = nil
+    @State private var showImportZipPicker = false
+    @State private var showBindFolderPicker = false
+    @State private var showRestoreFolderPicker = false
+
+    var palette: ThemePalette { vm.prefs.palette }
+
+    struct IdentifiableURL: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
+    var body: some View {
+        SubPageScaffold(title: "数据备份", palette: palette, onBack: { vm.goBack() }) {
+            // 全能签专属：防掉签本地「文件」App 自动双保险
+            VStack(alignment: .leading, spacing: 10) {
+                Text("🛡 全能签防掉签双保险（强烈建议开启）")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(palette.accent)
+                Text("在 iPhone「文件 → 我的 iPhone」里指定一个外部文件夹，每次发记录或修改后都会自动镜像最新备份。万一证书掉签需要卸载重装，点一下「从外部文件夹一键恢复」即可 100% 找回全部记录与照片语音。")
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.muted)
+                    .lineSpacing(3)
+
+                if vm.prefs.autoExternalBackup && !vm.prefs.externalFolderName.isEmpty {
+                    Text("✓ 已绑定目录：「\(vm.prefs.externalFolderName)」" + (vm.prefs.lastExternalBackupAt > 0 ? " · 最近同步 \(MomentFmt.time(vm.prefs.lastExternalBackupAt))" : ""))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(palette.ink)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        vm.markTransientLeave()
+                        showBindFolderPicker = true
+                    } label: {
+                        Text(vm.prefs.autoExternalBackup ? "更换外部备份目录" : "选择外部文件夹开启自动备份")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(palette.accent))
+                    }
+
+                    Button {
+                        vm.markTransientLeave()
+                        showRestoreFolderPicker = true
+                    } label: {
+                        Text("一键恢复")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(palette.accent)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(palette.soft))
+                    }
+                }
+            }
+            .padding(14)
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+
+            // 标准 .zip 导出导入（与安卓完全互通）
+            VStack(alignment: .leading, spacing: 10) {
+                Text("手动导出 / 导入备份包（与安卓版 100% 互通）")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(palette.muted)
+
+                Button {
+                    exportManualZip()
+                } label: {
+                    Text("导出完整备份 (.zip)")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.accent))
+                }
+
+                Button {
+                    vm.markTransientLeave()
+                    showImportZipPicker = true
+                } label: {
+                    Text("导入备份包（按 ID 只增不覆盖）")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(palette.accent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.soft))
+                }
+
+                Text("上次手动导出：\(vm.prefs.lastExportAt > 0 ? MomentFmt.full(vm.prefs.lastExportAt) : "尚未导出")")
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.muted)
+                Text("本机数据：\(vm.db.entryCount()) 条有效记录 · 媒体占用 \(MomentFmt.size(vm.store.mediaTotalSize()))")
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.muted)
+            }
+            .padding(14)
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+        }
+        .sheet(item: $exportingURL) { item in
+            ShareActivityView(url: item.url)
+        }
+        .sheet(isPresented: $showImportZipPicker) {
+            DocumentPickerView(folderMode: false) { url in
+                guard let u = url else { return }
+                let acc = u.startAccessingSecurityScopedResource()
+                defer { if acc { u.stopAccessingSecurityScopedResource() } }
+                do {
+                    let msg = try BackupManager.importZip(from: u)
+                    vm.profileChanged()
+                    vm.showToast(msg)
+                } catch {
+                    vm.showToast("导入失败：\(error.localizedDescription)")
+                }
+            }
+        }
+        .sheet(isPresented: $showBindFolderPicker) {
+            DocumentPickerView(folderMode: true) { url in
+                guard let u = url else { return }
+                if BackupManager.bindExternalFolder(u) {
+                    vm.showToast("已开启防掉签自动双备份！")
+                } else {
+                    vm.showToast("绑定目录失败，请换一个本地文件夹重试")
+                }
+            }
+        }
+        .sheet(isPresented: $showRestoreFolderPicker) {
+            DocumentPickerView(folderMode: true) { url in
+                guard let u = url else { return }
+                do {
+                    let msg = try BackupManager.restoreFromExternalFolder(u)
+                    _ = BackupManager.bindExternalFolder(u)
+                    vm.profileChanged()
+                    vm.showToast(msg)
+                } catch {
+                    vm.showToast("恢复失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func exportManualZip() {
+        vm.markTransientLeave()
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmm"
+        let name = "此刻-备份-\(f.string(from: Date())).zip"
+        let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try? FileManager.default.removeItem(at: tmpURL)
+        do {
+            let msg = try BackupManager.exportZip(to: tmpURL)
+            vm.showToast(msg)
+            exportingURL = IdentifiableURL(url: tmpURL)
+        } catch {
+            vm.showToast("导出失败：\(error.localizedDescription)")
+        }
+    }
+}
+
+struct ShareActivityView: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+struct DocumentPickerView: UIViewControllerRepresentable {
+    let folderMode: Bool
+    let onPick: (URL?) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let types: [UTType] = folderMode ? [.folder] : [.zip, .archive, .data]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: false)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let parent: DocumentPickerView
+        init(_ parent: DocumentPickerView) { self.parent = parent }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            parent.dismiss()
+            parent.onPick(nil)
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            parent.dismiss()
+            parent.onPick(urls.first)
+        }
+    }
+}
+
+// MARK: - 子页 6：隐私（4 位独立 PIN 应用锁）
+struct PrivacySubView: View {
+    @ObservedObject var vm: AppViewModel
+    @State private var pinInput = ""
+
+    var palette: ThemePalette { vm.prefs.palette }
+
+    var body: some View {
+        SubPageScaffold(title: "隐私", palette: palette, onBack: { vm.goBack() }) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("4 位数字 PIN 应用锁（退到后台即锁定）")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(palette.ink)
+                Text("当前状态：\(vm.prefs.isLockedEnabled ? "已开启（仅锁本机，不参与同步与备份）" : "未开启")")
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.muted)
+
+                SecureField("输入新的 4 位数字 PIN", text: $pinInput)
+                    .keyboardType(.numberPad)
+                    .padding(11)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(palette.bg))
+
+                HStack(spacing: 10) {
+                    Button {
+                        let digits = pinInput.filter(\.isNumber)
+                        guard digits.count == 4 else {
+                            vm.showToast("请输入刚好 4 位数字")
+                            return
+                        }
+                        vm.prefs.setPin(digits)
+                        vm.unlocked = true
+                        pinInput = ""
+                        vm.showToast("4 位 PIN 应用锁已启用")
+                    } label: {
+                        Text(vm.prefs.isLockedEnabled ? "修改 PIN" : "开启 PIN 锁")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(palette.accent))
+                    }
+
+                    if vm.prefs.isLockedEnabled {
+                        Button("关闭应用锁") {
+                            vm.prefs.setPin("")
+                            vm.unlocked = true
+                            vm.showToast("已关闭应用锁")
+                        }
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(palette.danger)
+                    }
+                }
+            }
+            .padding(14)
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+
+            VStack {
+                Toggle("超过 7 天未导出备份时在时间轴提醒", isOn: Binding(
+                    get: { vm.prefs.remindExport },
+                    set: { vm.prefs.remindExport = $0 }
+                ))
+                .tint(palette.accent)
+            }
+            .padding(14)
+            .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+        }
+    }
+}
+
+// MARK: - 版本与更新记录页
+struct AboutView: View {
+    @ObservedObject var vm: AppViewModel
+    var palette: ThemePalette { vm.prefs.palette }
+
+    private let history: [(String, String, [String])] = [
+        ("2026-12-01", "iOS 原生版首发 · 原稿永久保留与修改历史对齐", [
+            "纯 Swift + SwiftUI + SQLite 原生实现，与安卓 v2.2 数据库及加密协议 100% 互通",
+            "同 WiFi 局域网自动发现（UDP 47831）与端到端加密同步（TCP 47832 + ECDH + AES-256-GCM）",
+            "修改已发布记录不再覆盖原内容：原稿与原附件永久锁死在卡片上方，下方直接展示最新一次修改，点开可看完整修改历史过程",
+            "收回成「仅自己可看」时自动收回授给别人的「可修改」权限",
+            "专门内置「全能签防掉签外部目录自动双备份」，支持一键无损恢复全部记录与媒体原文件",
+            "完整支持 6 套主题配色与 6 套 iPhone 桌面图标动态切换"
+        ])
+    ]
+
+    var body: some View {
+        SubPageScaffold(title: "版本与更新记录", palette: palette, onBack: { vm.goBack() }) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("此刻  v2.2 (iOS Native)")
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundColor(palette.accent)
+                Text("内部版本 10 · 2026-12-01 构建")
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.muted)
+                Text("无需账号 · 无需服务器 · 数据只在这台设备和你授权的群里")
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.muted)
+                    .padding(.top, 4)
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 16).fill(palette.soft))
+
+            ForEach(0..<history.count, id: \.self) { idx in
+                let h = history[idx]
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(h.0).font(.system(size: 12)).foregroundColor(palette.muted)
+                    Text(h.1).font(.system(size: 15, weight: .bold)).foregroundColor(palette.ink)
+                    ForEach(h.2, id: \.self) { line in
+                        Text("·  \(line)")
+                            .font(.system(size: 12))
+                            .foregroundColor(palette.muted)
+                            .lineSpacing(3)
+                    }
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+            }
+        }
+    }
+}
+
+// MARK: - 4 位 PIN 锁屏页（居中简洁无多余图标，与安卓 LockPage.java 一致）
+struct LockScreenView: View {
+    @ObservedObject var vm: AppViewModel
+    @State private var digits: String = ""
+    @State private var shakeError = false
+
+    var palette: ThemePalette { vm.prefs.palette }
+
+    var body: some View {
+        VStack(spacing: 26) {
+            Spacer()
+            Text("此刻已锁定")
+                .font(.system(size: 22, weight: .bold))
+                .foregroundColor(palette.ink)
+            Text(shakeError ? "PIN 不正确，请重试" : "请输入 PIN 查看你的时间轴")
+                .font(.system(size: 14))
+                .foregroundColor(shakeError ? palette.danger : palette.muted)
+
+            HStack(spacing: 18) {
+                ForEach(0..<4, id: \.self) { i in
+                    Circle()
+                        .fill(i < digits.count ? palette.accent : palette.line)
+                        .frame(width: 14, height: 14)
+                }
+            }
+            .padding(.vertical, 8)
+
+            VStack(spacing: 14) {
+                ForEach([[1, 2, 3], [4, 5, 6], [7, 8, 9]], id: \.self) { row in
+                    HStack(spacing: 22) {
+                        ForEach(row, id: \.self) { num in
+                            keyBtn("\(num)") { appendDigit("\(num)") }
+                        }
+                    }
+                }
+                HStack(spacing: 22) {
+                    Color.clear.frame(width: 68, height: 68)
+                    keyBtn("0") { appendDigit("0") }
+                    keyBtn("⌫") {
+                        if !digits.isEmpty { digits.removeLast() }
+                    }
+                }
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.bg.ignoresSafeArea())
+        .onAppear { digits = "" }
+    }
+
+    private func keyBtn(_ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundColor(palette.ink)
+                .frame(width: 68, height: 68)
+                .background(Circle().fill(palette.card))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func appendDigit(_ d: String) {
+        guard digits.count < 4 else { return }
+        digits.append(d)
+        shakeError = false
+        if digits.count == 4 {
+            if vm.prefs.verifyPin(digits) {
+                digits = ""
+                vm.unlocked = true
+            } else {
+                digits = ""
+                shakeError = true
+            }
+        }
+    }
+}
+
+// MARK: - 全屏查看照片 / 视频（右上角一键存相册）
+struct MediaViewerSheet: View {
+    @ObservedObject var vm: AppViewModel
+    let context: ViewerContext
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let url = vm.store.fileURL(context.att.path)
+        ZStack {
+            Color(hex: 0x111116).ignoresSafeArea()
+            VStack(spacing: 0) {
+                HStack {
+                    Button("‹ 返回") { dismiss() }
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Text(MomentFmt.full(context.entry.createdAt))
+                        .font(.system(size: 13))
+                        .foregroundColor(.gray)
+                    Spacer()
+                    Button("存相册") {
+                        vm.store.saveToPhotoLibrary([context.att]) { n in
+                            vm.showToast(n > 0 ? "已存到系统相册" : "保存失败，请检查相册权限")
+                        }
+                    }
+                    .font(.system(size: 13, weight: .bold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.16))
+                    .foregroundColor(.white)
+                    .cornerRadius(8)
+                }
+                .padding(14)
+
+                Spacer()
+
+                if context.att.kind == MomentConst.VIDEO || context.att.kind == MomentConst.LIVE_VIDEO {
+                    VideoPlayer(player: AVPlayer(url: url))
+                        .frame(maxWidth: .infinity, maxHeight: 520)
+                } else if let img = UIImage(contentsOfFile: url.path) {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Text("媒体文件还在同步传输中…")
+                        .foregroundColor(.white.opacity(0.7))
+                }
+
+                Spacer()
+            }
+        }
+    }
+}

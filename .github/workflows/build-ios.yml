@@ -1,0 +1,54 @@
+name: Build iOS Unsigned IPA (此刻)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate 6 iOS AppIcons
+        run: |
+          python3 ios/make_ios_icons.py
+
+      - name: Generate Xcode Project via XcodeGen
+        run: |
+          if ! command -v xcodegen &> /dev/null; then
+            brew install xcodegen
+          fi
+          cd ios
+          xcodegen generate
+
+      - name: Build Unsigned Release .app for iPhone / iPad
+        run: |
+          cd ios
+          xcodebuild clean build \
+            -project MomentIOS.xcodeproj \
+            -scheme Moment \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package Payload into 此刻-iOS-v2.2.ipa (Ready for 全能签)
+        run: |
+          mkdir -p dist/Payload
+          cp -R ios/build/Build/Products/Release-iphoneos/Moment.app dist/Payload/
+          cd dist
+          zip -qry "此刻-iOS-v2.2.ipa" Payload
+          ls -lh "此刻-iOS-v2.2.ipa"
+
+      - name: Upload 此刻-iOS-v2.2.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cike-ios-ipa
+          path: dist/此刻-iOS-v2.2.ipa
+          if-no-files-found: error

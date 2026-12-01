@@ -1,0 +1,9 @@
+android-build/build/
+android-build/dist/
+android-build/*.jks
+ios/build/
+ios/MomentIOS.xcodeproj/
+dist/
+.DS_Store
+__pycache__/
+*.pyc
