@@ -83,25 +83,11 @@ enum RichText {
     }
 
     static func attributedString(_ marked: String, palette: ThemePalette, fontSize: CGFloat = 15) -> AttributedString {
-        let segments = parseSegments(marked)
-        var result = AttributedString()
-        for seg in segments {
-            var part = AttributedString(seg.text)
-            part.font = seg.bold ? .system(size: fontSize, weight: .bold) : .system(size: fontSize)
-            if seg.underline {
-                part.underlineStyle = .single
-            }
-            if seg.highlight {
-                part.backgroundColor = palette.soft
-            }
-            if let hex = seg.colorHex {
-                part.foregroundColor = Color(hex: hex)
-            } else {
-                part.foregroundColor = palette.ink
-            }
-            result.append(part)
+        let ns = nsAttributed(marked, palette: palette, fontSize: fontSize)
+        if let converted = try? AttributedString(ns, including: \.uiKit) {
+            return converted
         }
-        return result
+        return AttributedString(strip(marked))
     }
 
     // MARK: - NSAttributedString <-> Marked String（供富文本编辑器所见即所得使用）

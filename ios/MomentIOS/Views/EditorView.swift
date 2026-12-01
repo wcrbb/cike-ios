@@ -647,7 +647,7 @@ struct EditorView: View {
 
     private var recordingOverlay: some View {
         ZStack {
-            Color(holdCancel ? UIColor(red: 0.25, green: 0.08, blue: 0.08, alpha: 0.55) : UIColor.black.withAlphaComponent(0.38))
+            Color(uiColor: holdCancel ? UIColor(red: 0.25, green: 0.08, blue: 0.08, alpha: 0.55) : UIColor.black.withAlphaComponent(0.38))
                 .ignoresSafeArea()
             VStack(spacing: 10) {
                 Text("🎤").font(.system(size: 36))

@@ -160,7 +160,7 @@ final class SyncEngine: ObservableObject {
                     addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
                     addr.sin_family = sa_family_t(AF_INET)
                     addr.sin_port = Self.UDP_PORT.bigEndian
-                    addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+                    addr.sin_addr.s_addr = in_addr_t(0)
 
                     let bindRes = withUnsafePointer(to: &addr) {
                         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -290,7 +290,7 @@ final class SyncEngine: ObservableObject {
                     addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
                     addr.sin_family = sa_family_t(AF_INET)
                     addr.sin_port = Self.TCP_PORT.bigEndian
-                    addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+                    addr.sin_addr.s_addr = in_addr_t(0)
 
                     let ok = withUnsafePointer(to: &addr) {
                         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -325,7 +325,7 @@ final class SyncEngine: ObservableObject {
     private func configureSocketTimeouts(_ fd: Int32, seconds: Int) {
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: seconds, tv_usec: 0)
+        var tv = timeval(tv_sec: __darwin_time_t(seconds), tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     }
@@ -333,7 +333,7 @@ final class SyncEngine: ObservableObject {
     private func connectTcp(ip: String, port: UInt16, timeoutSec: Int = 6) -> Int32 {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { return -1 }
-        var flags = fcntl(fd, F_GETFL, 0)
+        var flags = fcntl(fd, F_GETFL)
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
 
         var addr = sockaddr_in()
@@ -366,7 +366,7 @@ final class SyncEngine: ObservableObject {
             Darwin.close(fd)
             return -1
         }
-        flags = fcntl(fd, F_GETFL, 0)
+        flags = fcntl(fd, F_GETFL)
         _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
         configureSocketTimeouts(fd, seconds: 120)
         return fd

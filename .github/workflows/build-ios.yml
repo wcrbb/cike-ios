@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 jobs:
   build-ipa:
     runs-on: macos-latest
@@ -26,8 +29,9 @@ jobs:
 
       - name: Build Unsigned Release .app for iPhone / iPad
         run: |
+          set -o pipefail
           cd ios
-          xcodebuild clean build \
+          if ! xcodebuild clean build \
             -project MomentIOS.xcodeproj \
             -scheme Moment \
             -configuration Release \
@@ -36,7 +40,13 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM=""
+            DEVELOPMENT_TEAM="" 2>&1 | tee build.log; then
+            echo "### Xcode 编译错误明细" >> $GITHUB_STEP_SUMMARY
+            echo '```text' >> $GITHUB_STEP_SUMMARY
+            grep -E "error:|fatal error:" build.log | head -n 40 >> $GITHUB_STEP_SUMMARY || tail -n 50 build.log >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            exit 1
+          fi
 
       - name: Package Payload into 此刻-iOS-v2.2.ipa (Ready for 全能签)
         run: |
