@@ -1013,22 +1013,41 @@ public class MainActivity extends Activity {
         boolean next = !prefs.autoMirrorEnabled();
         prefs.autoMirrorEnabled(next);
         if (next) {
-            toast("✓ 实时自动备份已开启！");
+            prefs.lastAutoMirrorError("");
             refresh();
             LiveBackup.mirrorImmediate(this, new LiveBackup.Callback() {
                 @Override public void done(final boolean ok, final String msg) {
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
-                            if (!ok) toast(msg);
+                            toast(ok ? ("✓ " + msg) : msg);
                             refresh();
                         }
                     });
                 }
             });
         } else {
+            prefs.lastAutoMirrorError("");
             toast("已关闭实时自动备份（目录里已有备份保留不动）");
             refresh();
         }
+    }
+
+    /** 手动点击「立即同步验证」：当场落盘并刷新读盘核验结果。 */
+    public void syncLiveBackupNow() {
+        if (!prefs.autoMirrorEnabled()) {
+            prefs.autoMirrorEnabled(true);
+        }
+        prefs.lastAutoMirrorError("");
+        LiveBackup.mirrorImmediate(this, new LiveBackup.Callback() {
+            @Override public void done(final boolean ok, final String msg) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        toast(ok ? ("✓ " + msg) : msg);
+                        refresh();
+                    }
+                });
+            }
+        });
     }
 
     public void switchToDefaultLiveBackupFolder() {

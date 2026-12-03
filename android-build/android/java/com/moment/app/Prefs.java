@@ -47,6 +47,14 @@ public final class Prefs {
     }
     public long lastAutoMirrorAt() { return p.getLong("last_auto_mirror_at", 0L); }
     public void lastAutoMirrorAt(long t) { p.edit().putLong("last_auto_mirror_at", t).apply(); }
+    public int lastAutoMirrorCount() { return p.getInt("last_auto_mirror_count", 0); }
+    public void lastAutoMirrorCount(int c) { p.edit().putInt("last_auto_mirror_count", c).apply(); }
+    public int lastAutoMirrorMediaCount() { return p.getInt("last_auto_mirror_media_count", 0); }
+    public void lastAutoMirrorMediaCount(int c) { p.edit().putInt("last_auto_mirror_media_count", c).apply(); }
+    public String lastAutoMirrorError() { return p.getString("last_auto_mirror_error", ""); }
+    public void lastAutoMirrorError(String s) {
+        p.edit().putString("last_auto_mirror_error", s == null ? "" : s).apply();
+    }
 
     /** 0 = B 默认；1..5 = 五套概念主题。只影响绘制层。 */
     public int theme() { return p.getInt("theme", 0); }

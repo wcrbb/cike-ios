@@ -18,7 +18,7 @@ final class MomentPrefs: ObservableObject {
         didSet { ud.set(avatar, forKey: "avatar") }
     }
     @Published var profileRev: Int64 {
-        didSet { ud.set(profileRev, forKey: "profile_rev") }
+        didSet { ud.set(NSNumber(value: profileRev), forKey: "profile_rev") }
     }
     @Published var pinHash: String {
         didSet { ud.set(pinHash, forKey: "pin_hash") }
@@ -36,10 +36,10 @@ final class MomentPrefs: ObservableObject {
         didSet { ud.set(syncState, forKey: "sync_state") }
     }
     @Published var lastSyncAt: Int64 {
-        didSet { ud.set(lastSyncAt, forKey: "last_sync_at") }
+        didSet { ud.set(NSNumber(value: lastSyncAt), forKey: "last_sync_at") }
     }
     @Published var lastExportAt: Int64 {
-        didSet { ud.set(lastExportAt, forKey: "last_export") }
+        didSet { ud.set(NSNumber(value: lastExportAt), forKey: "last_export") }
     }
     @Published var amapKey: String {
         didSet { ud.set(amapKey, forKey: "amap_key") }
@@ -51,7 +51,7 @@ final class MomentPrefs: ObservableObject {
         didSet { ud.set(adminId, forKey: "admin_id") }
     }
     @Published var epoch: Int64 {
-        didSet { ud.set(epoch, forKey: "epoch") }
+        didSet { ud.set(NSNumber(value: epoch), forKey: "epoch") }
     }
     @Published var paired: Bool {
         didSet { ud.set(paired, forKey: "paired") }
@@ -72,8 +72,20 @@ final class MomentPrefs: ObservableObject {
     @Published var externalFolderName: String {
         didSet { ud.set(externalFolderName, forKey: "external_folder_name") }
     }
+    @Published var externalFolderPath: String {
+        didSet { ud.set(externalFolderPath, forKey: "external_folder_path") }
+    }
     @Published var lastExternalBackupAt: Int64 {
-        didSet { ud.set(lastExternalBackupAt, forKey: "last_external_backup_at") }
+        didSet { ud.set(NSNumber(value: lastExternalBackupAt), forKey: "last_external_backup_at") }
+    }
+    @Published var lastExternalBackupCount: Int {
+        didSet { ud.set(lastExternalBackupCount, forKey: "last_external_backup_count") }
+    }
+    @Published var lastExternalBackupMediaCount: Int {
+        didSet { ud.set(lastExternalBackupMediaCount, forKey: "last_external_backup_media_count") }
+    }
+    @Published var lastExternalBackupError: String {
+        didSet { ud.set(lastExternalBackupError, forKey: "last_external_backup_error") }
     }
     /// v2.3 NAS / 云端服务器同步接口配置
     @Published var relayEnabled: Bool {
@@ -101,15 +113,15 @@ final class MomentPrefs: ObservableObject {
         let defaultName = UIDevice.current.name.isEmpty ? "我的 iPhone" : UIDevice.current.name
         deviceName = ud.string(forKey: "device_name") ?? defaultName
         avatar = ud.string(forKey: "avatar") ?? ""
-        profileRev = Int64(ud.integer(forKey: "profile_rev"))
+        profileRev = (ud.object(forKey: "profile_rev") as? NSNumber)?.int64Value ?? 0
         pinHash = ud.string(forKey: "pin_hash") ?? ""
         remindExport = ud.object(forKey: "remind_export") == nil ? true : ud.bool(forKey: "remind_export")
         autoSync = ud.object(forKey: "auto_sync") == nil ? true : ud.bool(forKey: "auto_sync")
         let iv = ud.integer(forKey: "sync_interval_sec")
         syncIntervalSec = iv > 0 ? iv : 15
         syncState = ud.string(forKey: "sync_state") ?? "同一 WiFi 自动同步"
-        lastSyncAt = Int64(ud.integer(forKey: "last_sync_at"))
-        lastExportAt = Int64(ud.integer(forKey: "last_export"))
+        lastSyncAt = (ud.object(forKey: "last_sync_at") as? NSNumber)?.int64Value ?? 0
+        lastExportAt = (ud.object(forKey: "last_export") as? NSNumber)?.int64Value ?? 0
         amapKey = ud.string(forKey: "amap_key") ?? ""
         if let g = ud.string(forKey: "group_id"), !g.isEmpty {
             groupId = g
@@ -119,7 +131,7 @@ final class MomentPrefs: ObservableObject {
             groupId = g
         }
         adminId = ud.string(forKey: "admin_id") ?? ""
-        let ep = Int64(ud.integer(forKey: "epoch"))
+        let ep = (ud.object(forKey: "epoch") as? NSNumber)?.int64Value ?? 0
         epoch = ep > 0 ? ep : 1
         paired = ud.bool(forKey: "paired")
         manualIp = ud.string(forKey: "manual_ip") ?? ""
@@ -127,7 +139,11 @@ final class MomentPrefs: ObservableObject {
         adminTransferHash = ud.string(forKey: "admin_transfer_hash") ?? ""
         autoExternalBackup = ud.bool(forKey: "auto_external_backup")
         externalFolderName = ud.string(forKey: "external_folder_name") ?? ""
-        lastExternalBackupAt = Int64(ud.integer(forKey: "last_external_backup_at"))
+        externalFolderPath = ud.string(forKey: "external_folder_path") ?? ""
+        lastExternalBackupAt = (ud.object(forKey: "last_external_backup_at") as? NSNumber)?.int64Value ?? 0
+        lastExternalBackupCount = ud.integer(forKey: "last_external_backup_count")
+        lastExternalBackupMediaCount = ud.integer(forKey: "last_external_backup_media_count")
+        lastExternalBackupError = ud.string(forKey: "last_external_backup_error") ?? ""
         relayEnabled = ud.bool(forKey: "relay_enabled")
         relayUrl = ud.string(forKey: "relay_url") ?? ""
         relayToken = ud.string(forKey: "relay_token") ?? ""

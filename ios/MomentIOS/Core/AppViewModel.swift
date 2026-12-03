@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Combine
 
 enum AppRoute: Equatable {
     case timeline
@@ -39,6 +40,7 @@ final class AppViewModel: ObservableObject {
     private var transientLeave = false
     private var transientAt: Int64 = 0
     private var toastWork: DispatchWorkItem?
+    private var prefsCancellable: AnyCancellable?
 
     let prefs = MomentPrefs.shared
     let db = MomentDB.shared
@@ -47,6 +49,11 @@ final class AppViewModel: ObservableObject {
 
     init() {
         unlocked = !prefs.isLockedEnabled
+        prefsCancellable = prefs.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.objectWillChange.send()
+            }
+        }
         reloadAll()
     }
 
@@ -94,6 +101,7 @@ final class AppViewModel: ObservableObject {
 
     func onSceneBackground() {
         AudioController.shared.stopPlay()
+        BackupManager.triggerExternalMirrorIfEnabled()
         if prefs.isLockedEnabled {
             if transientLeave {
                 transientAt = MomentPayload.nowMs()
@@ -115,6 +123,7 @@ final class AppViewModel: ObservableObject {
         if prefs.autoSync {
             sync.now()
         }
+        BackupManager.triggerExternalMirrorIfEnabled()
         GeoService.retryPendingGeocodes { [weak self] in
             self?.reloadAll()
         }

@@ -560,7 +560,7 @@ struct SettingsHomeView: View {
                         Text("版本与更新记录")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(palette.ink)
-                        Text("此刻 iOS v2.5（与安卓 v2.5 协议同步）")
+                        Text("此刻 iOS v2.6（与安卓 v2.6 协议同步）")
                             .font(.system(size: 12))
                             .foregroundColor(palette.muted)
                     }
@@ -1244,10 +1244,12 @@ struct AppearanceSubView: View {
 // MARK: - 子页 5：数据备份（含安卓互通 .zip 导出导入 + 全能签防掉签外部目录自动双备份）
 struct BackupSubView: View {
     @ObservedObject var vm: AppViewModel
+    @ObservedObject var prefs = MomentPrefs.shared
     @State private var exportingURL: IdentifiableURL? = nil
     @State private var showRestoreChoice = false
     @State private var activeImporter: ImporterPurpose? = nil
     @State private var showSystemImporter = false
+    @State private var diskReport: BackupManager.FolderDiskReport = BackupManager.inspectCurrentBackupFolder()
 
     enum ImporterPurpose {
         case bindFolder
@@ -1255,7 +1257,7 @@ struct BackupSubView: View {
         case importZip
     }
 
-    var palette: ThemePalette { vm.prefs.palette }
+    var palette: ThemePalette { prefs.palette }
 
     struct IdentifiableURL: Identifiable {
         let id = UUID()
@@ -1271,18 +1273,24 @@ struct BackupSubView: View {
         }
     }
 
+    private func refreshDiskReport() {
+        diskReport = BackupManager.inspectCurrentBackupFolder()
+    }
+
     var body: some View {
         SubPageScaffold(title: "数据备份", palette: palette, onBack: { vm.goBack() }) {
-            // 1:1 增量实时自动备份（一键开关直开 + 可选外部/iCloud 文件夹防掉签）
+            // 1:1 增量实时自动备份（一键开关直开 + 现场读盘核验 + 可选外部/iCloud 文件夹防掉签）
             VStack(alignment: .leading, spacing: 12) {
                 Toggle(isOn: Binding(
-                    get: { vm.prefs.autoExternalBackup },
+                    get: { prefs.autoExternalBackup },
                     set: { on in
                         if on {
-                            BackupManager.enableDefaultMirror()
-                            vm.showToast("✓ 实时自动备份已开启！")
+                            let res = BackupManager.enableDefaultMirror()
+                            refreshDiskReport()
+                            vm.showToast(res.ok ? "✓ \(res.message)" : res.message)
                         } else {
                             BackupManager.disableExternalMirror()
+                            refreshDiskReport()
                             vm.showToast("已关闭实时自动备份")
                         }
                     }
@@ -1291,7 +1299,7 @@ struct BackupSubView: View {
                         Text("⚡ 开启实时自动备份")
                             .font(.system(size: 15, weight: .bold))
                             .foregroundColor(palette.ink)
-                        Text("打开开关即生效，发布、修改、删除都会自动 1:1 实时同步")
+                        Text("打开开关即刻写入生效，发布、修改、删除都会自动 1:1 实时同步")
                             .font(.system(size: 12))
                             .foregroundColor(palette.muted)
                     }
@@ -1300,20 +1308,47 @@ struct BackupSubView: View {
 
                 Divider()
 
+                // 实时读盘核验状态框（真实读取目标文件夹内的 manifest.json 与 records.json，绝不黑盒）
                 VStack(alignment: .leading, spacing: 5) {
                     Text(BackupManager.currentLocationLabel)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(vm.prefs.autoExternalBackup ? palette.accent : palette.muted)
-                    if vm.prefs.autoExternalBackup && vm.prefs.lastExternalBackupAt > 0 {
-                        Text("最近实时同步：\(MomentFmt.full(vm.prefs.lastExternalBackupAt))")
-                            .font(.system(size: 11))
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(prefs.autoExternalBackup ? palette.ink : palette.muted)
+
+                    if prefs.autoExternalBackup {
+                        if !prefs.lastExternalBackupError.isEmpty {
+                            Text("⚠ \(prefs.lastExternalBackupError)")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(palette.danger)
+                                .lineSpacing(2)
+                        } else if diskReport.exists {
+                            Text("✓ 已读盘核实生效：文件夹内实存 \(diskReport.entryCount) 条记录、\(diskReport.mediaCount) 个媒体文件")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(palette.accent)
+                            let ts = diskReport.updatedAt > 0 ? diskReport.updatedAt : prefs.lastExternalBackupAt
+                            if ts > 0 {
+                                Text("最新落盘时间：\(MomentFmt.full(ts))（文件夹内含「此刻-实时备份状态.txt」可随时查看）")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(palette.muted)
+                            }
+                        } else {
+                            Text("尚未检测到备份文件，请点击下方「立即同步验证」生成")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(palette.danger)
+                        }
+                    } else {
+                        Text("当前状态：未开启（打开上方开关立即自动生成实时备份）")
+                            .font(.system(size: 12))
                             .foregroundColor(palette.muted)
                     }
-                    Text("提示：默认目录随开随用；若用全能签担心日后掉签需要卸载重装，可点下方「更换文件夹」存到 iCloud 云盘或「我的 iPhone」下的新建独立文件夹。")
-                        .font(.system(size: 11))
-                        .foregroundColor(palette.muted)
-                        .lineSpacing(3)
                 }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10).fill(palette.soft.opacity(0.65)))
+
+                Text("提示：默认目录随开随用；若用全能签担心日后掉签卸载重装，建议在「文件」App 新建一个独立文件夹（不要用系统自动生成的同名容器），再点下方「更换备份文件夹」选定它。")
+                    .font(.system(size: 11))
+                    .foregroundColor(palette.muted)
+                    .lineSpacing(3)
 
                 HStack(spacing: 10) {
                     Button {
@@ -1330,18 +1365,14 @@ struct BackupSubView: View {
                     }
 
                     Button {
-                        let defHasBackup = FileManager.default.fileExists(
-                            atPath: BackupManager.defaultMirrorDirectory.appendingPathComponent("manifest.json").path
-                        )
-                        if BackupManager.isUsingCustomFolder || defHasBackup {
-                            showRestoreChoice = true
-                        } else {
-                            vm.markTransientLeave()
-                            activeImporter = .restoreFolder
-                            showSystemImporter = true
+                        if !prefs.autoExternalBackup {
+                            prefs.autoExternalBackup = true
                         }
+                        let res = BackupManager.syncMirrorImmediately()
+                        refreshDiskReport()
+                        vm.showToast(res.ok ? "✓ 已核实落盘：\(res.message)" : res.message)
                     } label: {
-                        Text("一键 1:1 还原")
+                        Text("立即同步验证")
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(palette.accent)
                             .padding(.horizontal, 14)
@@ -1350,10 +1381,31 @@ struct BackupSubView: View {
                     }
                 }
 
+                Button {
+                    let defHasBackup = FileManager.default.fileExists(
+                        atPath: BackupManager.defaultMirrorDirectory.appendingPathComponent("manifest.json").path
+                    )
+                    if BackupManager.isUsingCustomFolder || defHasBackup {
+                        showRestoreChoice = true
+                    } else {
+                        vm.markTransientLeave()
+                        activeImporter = .restoreFolder
+                        showSystemImporter = true
+                    }
+                } label: {
+                    Text("一键 1:1 还原（从实时备份文件夹恢复）")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(palette.accent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.soft))
+                }
+
                 if BackupManager.isUsingCustomFolder {
                     Button("切回默认备份目录") {
-                        BackupManager.switchToDefaultFolder()
-                        vm.showToast("已切回默认实时备份目录")
+                        let res = BackupManager.switchToDefaultFolder()
+                        refreshDiskReport()
+                        vm.showToast(res.ok ? "✓ 已切回默认目录并完成同步" : res.message)
                     }
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(palette.muted)
@@ -1363,11 +1415,12 @@ struct BackupSubView: View {
             .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
             .confirmationDialog("一键从实时备份 1:1 还原", isPresented: $showRestoreChoice, titleVisibility: .visible) {
                 Button(BackupManager.isUsingCustomFolder
-                       ? "从当前目录「\(vm.prefs.externalFolderName)」还原"
+                       ? "从当前目录「\(prefs.externalFolderName)」还原"
                        : "从当前默认备份目录还原") {
                     do {
                         let msg = try BackupManager.restoreFromBoundFolder()
                         vm.profileChanged()
+                        refreshDiskReport()
                         vm.showToast(msg)
                     } catch {
                         vm.showToast("还原失败：\(error.localizedDescription)")
@@ -1413,7 +1466,7 @@ struct BackupSubView: View {
                         .background(RoundedRectangle(cornerRadius: 10).fill(palette.soft))
                 }
 
-                Text("上次手动导出：\(vm.prefs.lastExportAt > 0 ? MomentFmt.full(vm.prefs.lastExportAt) : "尚未导出")")
+                Text("上次手动导出：\(prefs.lastExportAt > 0 ? MomentFmt.full(prefs.lastExportAt) : "尚未导出")")
                     .font(.system(size: 12))
                     .foregroundColor(palette.muted)
                 Text("本机数据：\(vm.db.entryCount()) 条有效记录 · 媒体占用 \(MomentFmt.size(vm.store.mediaTotalSize()))")
@@ -1423,6 +1476,15 @@ struct BackupSubView: View {
             .padding(14)
             .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
         }
+        .onAppear {
+            if prefs.autoExternalBackup {
+                _ = BackupManager.syncMirrorImmediately()
+            }
+            refreshDiskReport()
+        }
+        .onChange(of: prefs.lastExternalBackupAt) { _ in refreshDiskReport() }
+        .onChange(of: prefs.externalFolderName) { _ in refreshDiskReport() }
+        .onChange(of: prefs.autoExternalBackup) { _ in refreshDiskReport() }
         .sheet(item: $exportingURL) { item in
             ShareActivityView(url: item.url)
         }
@@ -1440,16 +1502,15 @@ struct BackupSubView: View {
                 guard let u = urls.first else { return }
                 switch purpose {
                 case .bindFolder:
-                    if BackupManager.bindExternalFolder(u) {
-                        vm.showToast("✓ 已切换备份目录并开启实时备份！")
-                    } else {
-                        vm.showToast("无法写入该目录，请选 iCloud 云盘或新建普通文件夹")
-                    }
+                    let res = BackupManager.bindExternalFolder(u)
+                    refreshDiskReport()
+                    vm.showToast(res.message)
                 case .restoreFolder:
                     do {
                         let msg = try BackupManager.restoreFromExternalFolder(u)
                         _ = BackupManager.bindExternalFolder(u)
                         vm.profileChanged()
+                        refreshDiskReport()
                         vm.showToast(msg)
                     } catch {
                         vm.showToast("还原失败：\(error.localizedDescription)")
@@ -1460,6 +1521,7 @@ struct BackupSubView: View {
                     do {
                         let msg = try BackupManager.importZip(from: u)
                         vm.profileChanged()
+                        refreshDiskReport()
                         vm.showToast(msg)
                     } catch {
                         vm.showToast("导入失败：\(error.localizedDescription)")
@@ -1603,6 +1665,11 @@ struct AboutView: View {
     var palette: ThemePalette { vm.prefs.palette }
 
     private let history: [(String, String, [String])] = [
+        ("2026-12-03 15:45", "修复外部文件夹实时写入与落盘状态实时核验", [
+            "根治 iOS 26 外部文件夹与全能签环境下隐藏临时文件被系统拦截导致备份目录为空的问题（改用 NSFileCoordinator 协调直写 + 现场读盘校验）",
+            "修复数据备份页开关打开或更换文件夹后状态文字与时间不刷新的问题，新增实时读盘核验框与「立即同步验证」按钮",
+            "备份文件夹内自动生成中文可读的「此刻-实时备份状态.txt」，打开系统「文件」App 一眼即可核对最新备份时间与记录条数"
+        ]),
         ("2026-12-03 15:10", "实时自动备份一键直开开关 · 修复 iOS 26 文件夹选择", [
             "数据备份页新增「开启实时自动备份」直接开关：无需先选文件夹，点一下开关立即在默认目录自动开启 1:1 实时备份",
             "修复 iOS 26 液态玻璃系统下文件夹选择器点击「打开」无响应的问题（升级为苹果原生 SwiftUI fileImporter 接口）",
@@ -1636,10 +1703,10 @@ struct AboutView: View {
     var body: some View {
         SubPageScaffold(title: "版本与更新记录", palette: palette, onBack: { vm.goBack() }) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("此刻  v2.5 (iOS Native)")
+                Text("此刻  v2.6 (iOS Native)")
                     .font(.system(size: 22, weight: .bold))
                     .foregroundColor(palette.accent)
-                Text("内部版本 13 · 2026-12-03 构建")
+                Text("内部版本 14 · 2026-12-03 构建")
                     .font(.system(size: 12))
                     .foregroundColor(palette.muted)
                 Text("无需账号 · 无需服务器 · 数据只在这台设备和你授权的群里")

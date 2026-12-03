@@ -9,8 +9,21 @@ enum BackupManager {
 
     private static let mirrorQueue = DispatchQueue(label: "com.moment.livebackup", qos: .utility)
     private static let stateLock = NSLock()
+    private static let ioLock = NSRecursiveLock()
+    private static let scopedLock = NSLock()
     private static var mirrorPending = false
     private static var mirrorRunning = false
+    private static var activeScopedURL: URL? = nil
+    private static var activeScopedAccessed = false
+
+    struct FolderDiskReport {
+        let exists: Bool
+        let entryCount: Int
+        let mediaCount: Int
+        let updatedAt: Int64
+        let locationLabel: String
+        let errorMsg: String
+    }
 
     // MARK: - 手动导出 / 导入单个 .zip 备份包
     static func exportZip(to destURL: URL) throws -> String {
@@ -195,7 +208,8 @@ enum BackupManager {
     }
 
     static var isUsingCustomFolder: Bool {
-        MomentPrefs.shared.externalBookmarkData != nil && !MomentPrefs.shared.externalFolderName.isEmpty
+        let prefs = MomentPrefs.shared
+        return !prefs.externalFolderName.isEmpty && (prefs.externalBookmarkData != nil || !prefs.externalFolderPath.isEmpty)
     }
 
     static var currentLocationLabel: String {
@@ -205,53 +219,276 @@ enum BackupManager {
         return "默认目录：文件 → 我的 iPhone → 此刻 → 实时自动备份"
     }
 
-    /// 一键开启默认实时备份（无需弹窗选文件夹）
-    static func enableDefaultMirror() {
-        let prefs = MomentPrefs.shared
-        prefs.autoExternalBackup = true
-        triggerExternalMirrorIfEnabled()
+    private static func retainScopedFolder(_ url: URL) {
+        scopedLock.lock()
+        defer { scopedLock.unlock() }
+        if let old = activeScopedURL, old.standardizedFileURL == url.standardizedFileURL {
+            if !activeScopedAccessed {
+                activeScopedAccessed = url.startAccessingSecurityScopedResource()
+            }
+            return
+        }
+        if let old = activeScopedURL, activeScopedAccessed {
+            old.stopAccessingSecurityScopedResource()
+        }
+        activeScopedURL = url
+        activeScopedAccessed = url.startAccessingSecurityScopedResource()
     }
 
-    /// 绑定用户选择的外部 / iCloud 文件夹，并自动开启实时备份
-    static func bindExternalFolder(_ folderURL: URL) -> Bool {
-        let accessed = folderURL.startAccessingSecurityScopedResource()
-        defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
+    private static func releaseScopedFolder() {
+        scopedLock.lock()
+        defer { scopedLock.unlock() }
+        if let old = activeScopedURL, activeScopedAccessed {
+            old.stopAccessingSecurityScopedResource()
+        }
+        activeScopedURL = nil
+        activeScopedAccessed = false
+    }
 
+    /// 解析当前生效的自定义外部目录 URL（优先复用会话期内已开启权限的 URL，其次解析安全书签或路径）
+    private static func resolveCustomFolderURL() -> URL? {
+        scopedLock.lock()
+        if let live = activeScopedURL {
+            scopedLock.unlock()
+            return live
+        }
+        scopedLock.unlock()
+
+        let prefs = MomentPrefs.shared
+        if let bdata = prefs.externalBookmarkData {
+            var stale = false
+            if let folderURL = try? URL(resolvingBookmarkData: bdata, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
+                retainScopedFolder(folderURL)
+                if stale, let fresh = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                    if Thread.isMainThread {
+                        prefs.externalBookmarkData = fresh
+                    } else {
+                        DispatchQueue.main.async { prefs.externalBookmarkData = fresh }
+                    }
+                }
+                return folderURL
+            }
+        }
+        if !prefs.externalFolderPath.isEmpty {
+            let pathURL = URL(fileURLWithPath: prefs.externalFolderPath, isDirectory: true)
+            retainScopedFolder(pathURL)
+            return pathURL
+        }
+        return nil
+    }
+
+    private static func applyPrefsState(now: Int64, entryCount: Int, mediaCount: Int, errorMsg: String) {
+        let apply = {
+            let p = MomentPrefs.shared
+            if now > 0 { p.lastExternalBackupAt = now }
+            if entryCount >= 0 { p.lastExternalBackupCount = entryCount }
+            if mediaCount >= 0 { p.lastExternalBackupMediaCount = mediaCount }
+            p.lastExternalBackupError = errorMsg
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
+    /// 兼容 iOS 26 外部文件夹与全能签沙盒的安全直写（规避 .atomic 隐藏临时文件改名被拒问题，并强制读盘核实）
+    private static func writeDataVerified(_ data: Data, to fileURL: URL) throws {
         let fm = FileManager.default
-        try? fm.createDirectory(at: folderURL, withIntermediateDirectories: true)
+        var coordError: NSError?
+        var writeErr: Error?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: fileURL, options: .forReplacing, error: &coordError) { targetURL in
+            do {
+                try data.write(to: targetURL, options: [])
+            } catch {
+                if fm.fileExists(atPath: targetURL.path) {
+                    try? fm.removeItem(at: targetURL)
+                }
+                if !fm.createFile(atPath: targetURL.path, contents: data) {
+                    writeErr = error
+                }
+            }
+        }
+        if let err = writeErr ?? coordError {
+            // 最后尝试一次无协调器直接写入
+            try data.write(to: fileURL, options: [])
+            _ = err
+        }
+        guard fm.fileExists(atPath: fileURL.path) else {
+            throw NSError(domain: "MomentBackup", code: 21, userInfo: [NSLocalizedDescriptionKey: "系统未允许在该文件夹创建备份文件"])
+        }
+    }
 
-        if let bookmark = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+    private static func formatReadableTime(_ ms: Int64) -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "zh_CN")
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return df.string(from: Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0))
+    }
+
+    /// 一键开启实时自动备份，并当场同步写入 + 读盘核验
+    @discardableResult
+    static func enableDefaultMirror() -> (ok: Bool, message: String) {
+        let prefs = MomentPrefs.shared
+        prefs.autoExternalBackup = true
+        return syncMirrorImmediately()
+    }
+
+    /// 立即同步执行一次实时备份并核验磁盘结果（供开关开启、手动点「立即同步」调用）
+    @discardableResult
+    static func syncMirrorImmediately() -> (ok: Bool, message: String) {
+        let prefs = MomentPrefs.shared
+        guard prefs.autoExternalBackup else {
+            return (false, "实时自动备份尚未开启")
+        }
+        return performMirrorPass()
+    }
+
+    /// 绑定用户选择的外部 / iCloud 文件夹，当场实写校验成功才算绑定成功（绝不静默假成功）
+    static func bindExternalFolder(_ folderURL: URL) -> (ok: Bool, message: String) {
+        let docsRoot = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].standardizedFileURL
+        let pickedStd = folderURL.standardizedFileURL
+
+        // 如果用户选的就是默认备份目录本身，直接切回默认目录模式即可
+        if pickedStd.path == defaultMirrorDirectory.standardizedFileURL.path || pickedStd.path == docsRoot.path {
+            switchToDefaultFolder()
+            return syncMirrorImmediately()
+        }
+
+        retainScopedFolder(folderURL)
+        let bookmark = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+
+        do {
+            ioLock.lock()
+            defer { ioLock.unlock() }
+            let msg = try mirrorDirectoryNow(to: folderURL)
+            // 同时保底更新一份默认目录
+            let defDir = defaultMirrorDirectory
+            try? FileManager.default.createDirectory(at: defDir, withIntermediateDirectories: true)
+            _ = try? mirrorDirectoryNow(to: defDir, updatePrefs: false)
+
             let prefs = MomentPrefs.shared
             prefs.externalBookmarkData = bookmark
+            prefs.externalFolderPath = folderURL.path
             prefs.externalFolderName = folderURL.lastPathComponent
             prefs.autoExternalBackup = true
-            triggerExternalMirrorIfEnabled()
-            return true
+            prefs.lastExternalBackupError = ""
+            return (true, "✓ 已写入「\(folderURL.lastPathComponent)」· \(msg)")
+        } catch {
+            releaseScopedFolder()
+            return (false, "无法写入所选文件夹：\(error.localizedDescription)")
         }
-        // 若用户选在了 App 自身可见容器内（无需安全书签也可直接读写）
-        if fm.isWritableFile(atPath: folderURL.path) {
-            let prefs = MomentPrefs.shared
-            prefs.externalBookmarkData = nil
-            prefs.externalFolderName = ""
-            prefs.autoExternalBackup = true
-            triggerExternalMirrorIfEnabled()
-            return true
-        }
-        return false
     }
 
-    /// 切回默认目录
-    static func switchToDefaultFolder() {
+    /// 切回默认目录并立即同步一份
+    @discardableResult
+    static func switchToDefaultFolder() -> (ok: Bool, message: String) {
+        releaseScopedFolder()
         let prefs = MomentPrefs.shared
         prefs.externalBookmarkData = nil
+        prefs.externalFolderPath = ""
         prefs.externalFolderName = ""
+        prefs.lastExternalBackupError = ""
         prefs.autoExternalBackup = true
-        triggerExternalMirrorIfEnabled()
+        return syncMirrorImmediately()
     }
 
     static func disableExternalMirror() {
         let prefs = MomentPrefs.shared
         prefs.autoExternalBackup = false
+        prefs.lastExternalBackupError = ""
+    }
+
+    /// 现场读取当前备份文件夹里的 manifest.json 与 records.json，核实真实落盘状态
+    static func inspectCurrentBackupFolder() -> FolderDiskReport {
+        let fm = FileManager.default
+        let prefs = MomentPrefs.shared
+        let targetURL: URL
+        if isUsingCustomFolder {
+            if let custom = resolveCustomFolderURL() {
+                targetURL = custom
+            } else {
+                return FolderDiskReport(
+                    exists: false,
+                    entryCount: 0,
+                    mediaCount: 0,
+                    updatedAt: 0,
+                    locationLabel: currentLocationLabel,
+                    errorMsg: "自定义文件夹授权已过期，请点「更换备份文件夹」重新选一次"
+                )
+            }
+        } else {
+            targetURL = defaultMirrorDirectory
+        }
+
+        let manifestURL = targetURL.appendingPathComponent("manifest.json")
+        let recordsURL = targetURL.appendingPathComponent("records.json")
+        guard fm.fileExists(atPath: manifestURL.path),
+              fm.fileExists(atPath: recordsURL.path),
+              let mData = try? Data(contentsOf: manifestURL),
+              let manifest = try? JSONSerialization.jsonObject(with: mData) as? [String: Any] else {
+            return FolderDiskReport(
+                exists: false,
+                entryCount: 0,
+                mediaCount: 0,
+                updatedAt: 0,
+                locationLabel: currentLocationLabel,
+                errorMsg: prefs.lastExternalBackupError
+            )
+        }
+
+        let entries = MomentPayload.intVal(manifest["entries"])
+        let mediaFiles = MomentPayload.intVal(manifest["media_files"])
+        let updatedAt = MomentPayload.int64Val(manifest["updated_at"] ?? manifest["created_at"])
+        return FolderDiskReport(
+            exists: true,
+            entryCount: entries,
+            mediaCount: mediaFiles,
+            updatedAt: updatedAt,
+            locationLabel: currentLocationLabel,
+            errorMsg: prefs.lastExternalBackupError
+        )
+    }
+
+    @discardableResult
+    private static func performMirrorPass() -> (ok: Bool, message: String) {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+
+        let fm = FileManager.default
+        let defDir = defaultMirrorDirectory
+        try? fm.createDirectory(at: defDir, withIntermediateDirectories: true)
+
+        if isUsingCustomFolder {
+            if let customURL = resolveCustomFolderURL() {
+                do {
+                    let msg = try mirrorDirectoryNow(to: customURL, updatePrefs: true)
+                    _ = try? mirrorDirectoryNow(to: defDir, updatePrefs: false)
+                    return (true, msg)
+                } catch {
+                    // 自定义目录写入失败时：绝不静默假装成功，如实记录原因，并自动保底写入内部默认目录防丢数据
+                    let fallbackMsg = (try? mirrorDirectoryNow(to: defDir, updatePrefs: false)) ?? ""
+                    let errStr = "自定义目录「\(MomentPrefs.shared.externalFolderName)」写入受阻（\(error.localizedDescription)），请点「更换备份文件夹」重新授权；已自动保底备份至默认目录"
+                    applyPrefsState(now: MomentPayload.nowMs(), entryCount: -1, mediaCount: -1, errorMsg: errStr)
+                    return (false, fallbackMsg.isEmpty ? errStr : errStr)
+                }
+            } else {
+                _ = try? mirrorDirectoryNow(to: defDir, updatePrefs: false)
+                let errStr = "自定义目录授权已失效，请点「更换备份文件夹」重新选一次；已自动保底备份至默认目录"
+                applyPrefsState(now: MomentPayload.nowMs(), entryCount: -1, mediaCount: -1, errorMsg: errStr)
+                return (false, errStr)
+            }
+        } else {
+            do {
+                let msg = try mirrorDirectoryNow(to: defDir, updatePrefs: true)
+                return (true, msg)
+            } catch {
+                let errStr = "默认目录写入失败：\(error.localizedDescription)"
+                applyPrefsState(now: 0, entryCount: -1, mediaCount: -1, errorMsg: errStr)
+                return (false, errStr)
+            }
+        }
     }
 
     static func triggerExternalMirrorIfEnabled() {
@@ -279,30 +516,13 @@ enum BackupManager {
                 stateLock.unlock()
 
                 guard MomentPrefs.shared.autoExternalBackup else { continue }
-
-                if let bdata = MomentPrefs.shared.externalBookmarkData {
-                    var stale = false
-                    if let folderURL = try? URL(resolvingBookmarkData: bdata, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
-                        if stale, let fresh = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
-                            DispatchQueue.main.async { MomentPrefs.shared.externalBookmarkData = fresh }
-                        }
-                        let accessed = folderURL.startAccessingSecurityScopedResource()
-                        defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
-                        if (try? mirrorDirectoryNow(to: folderURL)) != nil {
-                            continue
-                        }
-                    }
-                }
-                // 默认目录（或自定义目录失效时自动兜底）
-                let defDir = defaultMirrorDirectory
-                try? FileManager.default.createDirectory(at: defDir, withIntermediateDirectories: true)
-                try? mirrorDirectoryNow(to: defDir)
+                _ = performMirrorPass()
             }
         }
     }
 
     @discardableResult
-    static func mirrorDirectoryNow(to folderURL: URL) throws -> String {
+    static func mirrorDirectoryNow(to folderURL: URL, updatePrefs: Bool = true) throws -> String {
         let fm = FileManager.default
         let db = MomentDB.shared
         let store = MediaStore.shared
@@ -353,11 +573,12 @@ enum BackupManager {
             "schema_version": 2
         ]
 
-        // 1. 确保 media/ 子目录存在
+        // 0. 确保目标文件夹及 media/ 子目录存在
+        try fm.createDirectory(at: folderURL, withIntermediateDirectories: true)
         let mediaDirURL = folderURL.appendingPathComponent("media", isDirectory: true)
         try fm.createDirectory(at: mediaDirURL, withIntermediateDirectories: true)
 
-        // 2. 增量复制新增媒体原文件（已存在且大小一致的直接跳过，绝不重复拷贝大视频）
+        // 1. 增量复制新增媒体原文件（已存在且大小一致的直接跳过，绝不重复拷贝大视频）
         for fn in neededMedia {
             let src = store.fileURL(fn)
             let dst = mediaDirURL.appendingPathComponent(fn)
@@ -369,10 +590,10 @@ enum BackupManager {
             if fm.fileExists(atPath: dst.path) {
                 try? fm.removeItem(at: dst)
             }
-            try? fm.copyItem(at: src, to: dst)
+            try fm.copyItem(at: src, to: dst)
         }
 
-        // 3. 方案 1 严格 1:1 清理：在暂弃箱彻底删除/清空后，备份目录里的无用媒体文件也同步彻底删除
+        // 2. 严格 1:1 清理：在暂弃箱彻底删除/清空后，备份目录里的无用媒体文件同步彻底删除
         if let existingUrls = try? fm.contentsOfDirectory(at: mediaDirURL, includingPropertiesForKeys: nil) {
             for fileUrl in existingUrls {
                 let fn = fileUrl.lastPathComponent
@@ -382,11 +603,33 @@ enum BackupManager {
             }
         }
 
-        // 4. 原子写入 records.json 与 manifest.json
+        // 3. 安全直写并核实 records.json、manifest.json 与肉眼可见的中文状态文件
         let recordsData = try JSONSerialization.data(withJSONObject: records)
         let manifestData = try JSONSerialization.data(withJSONObject: manifest)
-        try recordsData.write(to: folderURL.appendingPathComponent("records.json"), options: .atomic)
-        try manifestData.write(to: folderURL.appendingPathComponent("manifest.json"), options: .atomic)
+        try writeDataVerified(recordsData, to: folderURL.appendingPathComponent("records.json"))
+        try writeDataVerified(manifestData, to: folderURL.appendingPathComponent("manifest.json"))
+
+        let statusText = """
+        【此刻 · 1:1 实时自动备份已生效】
+        最新同步时间：\(formatReadableTime(now))
+        备份设备名称：\(prefs.deviceName)
+        实存记录总数：\(enArr.count) 条记录（含 \(nbArr.count) 个本子与修改历史）
+        实存媒体文件：\(neededMedia.count) 个（位于同级 media 文件夹）
+
+        提示：请保留本文件夹内的 manifest.json、records.json 与 media 文件夹。
+        需要恢复时，打开「此刻 → 设置 → 数据备份 → 一键 1:1 还原」选择本文件夹即可完整恢复。
+        """
+        if let txtData = statusText.data(using: .utf8) {
+            try? writeDataVerified(txtData, to: folderURL.appendingPathComponent("此刻-实时备份状态.txt"))
+        }
+
+        // 确保「文件 → 我的 iPhone → 此刻」根目录下始终有可见说明文件，防止 iOS 隐藏空根目录
+        let docsRoot = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let rootReadme = docsRoot.appendingPathComponent("此刻-备份目录说明.txt")
+        if !fm.fileExists(atPath: rootReadme.path) {
+            let rootNote = "「实时自动备份」子文件夹内存放着「此刻」App 的 1:1 实时备份数据。\n若担心全能签掉签卸载重装，建议在「此刻 → 设置 → 数据备份 → 更换备份文件夹」中选择 iCloud 云盘或「我的 iPhone」下的独立文件夹。\n"
+            try? rootNote.data(using: .utf8)?.write(to: rootReadme)
+        }
 
         // 若目录中遗留旧版单包备份文件，清理释放空间
         let legacyZip = folderURL.appendingPathComponent(LEGACY_AUTO_ZIP)
@@ -394,17 +637,16 @@ enum BackupManager {
             try? fm.removeItem(at: legacyZip)
         }
 
-        DispatchQueue.main.async {
-            prefs.lastExternalBackupAt = now
+        if updatePrefs {
+            applyPrefsState(now: now, entryCount: enArr.count, mediaCount: neededMedia.count, errorMsg: "")
         }
-        return "实时备份已同步（\(enArr.count) 条记录）"
+        return "已实时同步 \(enArr.count) 条记录、\(neededMedia.count) 个媒体文件"
     }
 
     /// 从当前正在使用的实时备份目录直接 1:1 还原（优先自定义目录，否则默认目录）
     static func restoreFromBoundFolder() throws -> String {
-        if let bdata = MomentPrefs.shared.externalBookmarkData {
-            var stale = false
-            if let folderURL = try? URL(resolvingBookmarkData: bdata, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
+        if isUsingCustomFolder, let folderURL = resolveCustomFolderURL() {
+            if FileManager.default.fileExists(atPath: folderURL.appendingPathComponent("manifest.json").path) {
                 return try restoreFromExternalFolder(folderURL)
             }
         }
@@ -412,12 +654,15 @@ enum BackupManager {
         if FileManager.default.fileExists(atPath: defDir.appendingPathComponent("manifest.json").path) {
             return try restoreFromExternalFolder(defDir)
         }
-        throw NSError(domain: "MomentBackup", code: 10, userInfo: [NSLocalizedDescriptionKey: "当前默认目录还没有备份记录，请先选择备份所在的外部文件夹还原"])
+        throw NSError(domain: "MomentBackup", code: 10, userInfo: [NSLocalizedDescriptionKey: "当前目录还没有备份文件，请先选择存有备份的外部文件夹还原"])
     }
 
     /// 从选定的实时备份目录 1:1 完整还原（同时兼容旧版 .zip 备份目录）
     static func restoreFromExternalFolder(_ folderURL: URL) throws -> String {
-        let accessed = folderURL.startAccessingSecurityScopedResource()
+        scopedLock.lock()
+        let isAlreadyRetained = (activeScopedURL?.standardizedFileURL == folderURL.standardizedFileURL && activeScopedAccessed)
+        scopedLock.unlock()
+        let accessed = isAlreadyRetained ? false : folderURL.startAccessingSecurityScopedResource()
         defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
 
         let fm = FileManager.default

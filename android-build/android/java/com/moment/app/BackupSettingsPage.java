@@ -28,11 +28,18 @@ public class BackupSettingsPage extends SubPage {
         String locTitle = customFolder
                 ? ("当前存放位置：自定义文件夹「" + folder + "」")
                 : "当前存放位置：默认目录（点此可更换外部文件夹）";
-        String locSub = (liveOn && lastMirror > 0 ? "最近实时同步：" + Fmt.full(lastMirror) + "\n" : "")
-                + "默认目录点开开关即生效；若希望卸载 App 后备份仍留在手机里，点此选一个外部文件夹（选完自动保持开启）";
+        String verifySummary = LiveBackup.inspectDiskSummary(getContext());
+        String locSub = verifySummary + "\n"
+                + "提示：若希望卸载 App 后备份仍留在手机存储里，点此选一个外部文件夹（选完自动保持开启）";
         gLive.addView(row(locTitle, locSub, new View.OnClickListener() {
             @Override public void onClick(View v) { h.bindLiveBackupFolder(); }
         }));
+        gLive.addView(Ui.line(getContext()));
+        gLive.addView(row("立即同步验证",
+                "当场执行一次 1:1 实时同步并读取文件夹核实记录条数",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { h.syncLiveBackupNow(); }
+                }));
         if (customFolder) {
             gLive.addView(Ui.line(getContext()));
             gLive.addView(row("切回默认备份目录", "取消自定义外部文件夹，回到默认目录",

@@ -50,19 +50,19 @@ jobs:
             exit 1
           fi
 
-      - name: Package Payload into 此刻-iOS-v2.5.ipa (Ready for 全能签)
+      - name: Package Payload into 此刻-iOS-v2.6.ipa (Ready for 全能签)
         run: |
           /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" ios/build/Build/Products/Release-iphoneos/Moment.app/Info.plist
           /usr/libexec/PlistBuddy -c "Print :UILaunchStoryboardName" ios/build/Build/Products/Release-iphoneos/Moment.app/Info.plist
           mkdir -p dist/Payload
           cp -R ios/build/Build/Products/Release-iphoneos/Moment.app dist/Payload/
           cd dist
-          zip -qry "此刻-iOS-v2.5.ipa" Payload
-          ls -lh "此刻-iOS-v2.5.ipa"
+          zip -qry "此刻-iOS-v2.6.ipa" Payload
+          ls -lh "此刻-iOS-v2.6.ipa"
 
-      - name: Upload 此刻-iOS-v2.5.ipa Artifact
+      - name: Upload 此刻-iOS-v2.6.ipa Artifact
         uses: actions/upload-artifact@v4
         with:
           name: cike-ios-ipa
-          path: dist/此刻-iOS-v2.5.ipa
+          path: dist/此刻-iOS-v2.6.ipa
           if-no-files-found: error

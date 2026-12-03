@@ -68,6 +68,7 @@ public final class LiveBackup {
                     try {
                         mirrorNow(app);
                     } catch (Exception e) {
+                        new Prefs(app).lastAutoMirrorError("写入受阻：" + e.getMessage());
                         Log.w("moment-livebackup", "实时自动备份未完成", e);
                     }
                 }
@@ -84,6 +85,7 @@ public final class LiveBackup {
                     String msg = mirrorNow(app);
                     if (cb != null) cb.done(true, msg);
                 } catch (Exception e) {
+                    new Prefs(app).lastAutoMirrorError("写入受阻：" + e.getMessage());
                     if (cb != null) cb.done(false, "实时备份失败：" + e.getMessage());
                 }
             }
@@ -252,12 +254,22 @@ public final class LiveBackup {
                 }
             }
 
-            // 4. 安全更新 records.json 与 manifest.json（先写 .tmp 校验完整后再替换正本，绝不写坏）
+            // 4. 安全更新 records.json、manifest.json 与肉眼可见的中文状态说明文件
             writeJsonAtomically(cr, treeUri, rootDocId, rootDocUri, "records.json", records.toString());
             writeJsonAtomically(cr, treeUri, rootDocId, rootDocUri, "manifest.json", manifest.toString());
+            String statusTxt = buildStatusNote(now, prefs.deviceName(), enArr.length(), nbArr.length(), neededMedia.size());
+            try {
+                writeTextDoc(cr, treeUri, rootDocId, rootDocUri, "此刻-实时备份状态.txt", statusTxt);
+            } catch (Exception ignored) {}
+
+            // 同时保底更新一份本地默认目录
+            try { mirrorToLocalDirInternal(app, defaultMirrorDir(app), false); } catch (Exception ignored) {}
 
             prefs.lastAutoMirrorAt(now);
-            return "实时备份已就绪（共 " + enArr.length() + " 条记录、" + neededMedia.size()
+            prefs.lastAutoMirrorCount(enArr.length());
+            prefs.lastAutoMirrorMediaCount(neededMedia.size());
+            prefs.lastAutoMirrorError("");
+            return "实时备份已核实落盘（共 " + enArr.length() + " 条记录、" + neededMedia.size()
                     + " 个媒体文件" + (copiedMedia > 0 ? "，本次新增 " + copiedMedia + " 个" : "")
                     + (purgedMedia > 0 ? "，同步清理 " + purgedMedia + " 个" : "") + "）";
         } finally {
@@ -521,8 +533,82 @@ public final class LiveBackup {
         return "application/octet-stream";
     }
 
+    private static void writeTextDoc(ContentResolver cr, Uri treeUri, String rootDocId,
+                                     Uri rootDocUri, String name, String content) throws Exception {
+        Map<String, ChildDoc> children = listChildren(cr, treeUri, rootDocId);
+        ChildDoc cur = children.get(name);
+        if (cur != null) {
+            try {
+                DocumentsContract.deleteDocument(cr,
+                        DocumentsContract.buildDocumentUriUsingTree(treeUri, cur.docId));
+            } catch (Exception ignored) {}
+        }
+        Uri destUri = DocumentsContract.createDocument(cr, rootDocUri, "text/plain", name);
+        if (destUri != null) {
+            writeBytes(cr, destUri, content.getBytes(UTF8));
+        }
+    }
+
+    private static String buildStatusNote(long now, String devName, int entries, int books, int medias) {
+        return "【此刻 · 1:1 实时自动备份已生效】\n"
+                + "最新同步时间：" + Fmt.full(now) + "\n"
+                + "备份设备名称：" + devName + "\n"
+                + "实存记录总数：" + entries + " 条记录（含 " + books + " 个本子与修改历史）\n"
+                + "实存媒体文件：" + medias + " 个（位于同级 media 文件夹）\n\n"
+                + "提示：请保留本文件夹内的 manifest.json、records.json 与 media 文件夹。\n"
+                + "需要恢复时，打开「此刻 → 设置 → 数据备份 → 一键从实时备份 1:1 还原」选择本文件夹即可。\n";
+    }
+
+    /** 现场核验当前实时备份目录内的 manifest.json 是否真实落盘，返回给数据备份页直显。 */
+    public static String inspectDiskSummary(Context ctx) {
+        Context app = ctx.getApplicationContext();
+        Prefs prefs = new Prefs(app);
+        if (!prefs.autoMirrorEnabled()) {
+            return "当前状态：未开启（打开上方开关立即自动写入生效）";
+        }
+        String err = prefs.lastAutoMirrorError();
+        if (err != null && !err.isEmpty()) {
+            return "⚠ " + err;
+        }
+        try {
+            if (prefs.hasCustomMirrorFolder()) {
+                Uri treeUri = Uri.parse(prefs.autoMirrorTreeUri());
+                ContentResolver cr = app.getContentResolver();
+                String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                Map<String, ChildDoc> children = listChildren(cr, treeUri, rootDocId);
+                String mText = readDocString(cr, treeUri, children, "manifest.json", "manifest.json.tmp");
+                if (mText != null) {
+                    JSONObject m = new JSONObject(mText);
+                    int cnt = m.optInt("entries", 0);
+                    int mc = m.optInt("media_files", 0);
+                    long ts = m.optLong("updated_at", m.optLong("created_at", prefs.lastAutoMirrorAt()));
+                    return "✓ 已读盘核实生效：文件夹内实存 " + cnt + " 条记录、" + mc + " 个媒体文件\n"
+                            + "最新落盘时间：" + Fmt.full(ts);
+                }
+                return "尚未在自定义目录检测到备份文件，请点下方「立即同步验证」";
+            } else {
+                File mf = new File(defaultMirrorDir(app), "manifest.json");
+                if (mf.exists()) {
+                    JSONObject m = new JSONObject(readLocalString(mf));
+                    int cnt = m.optInt("entries", 0);
+                    int mc = m.optInt("media_files", 0);
+                    long ts = m.optLong("updated_at", m.optLong("created_at", prefs.lastAutoMirrorAt()));
+                    return "✓ 已读盘核实生效：默认目录内实存 " + cnt + " 条记录、" + mc + " 个媒体文件\n"
+                            + "最新落盘时间：" + Fmt.full(ts);
+                }
+                return "正在生成初始备份，可点下方「立即同步验证」";
+            }
+        } catch (Exception e) {
+            return "⚠ 目录读取受阻（" + e.getMessage() + "），请重新选择备份文件夹";
+        }
+    }
+
     /** 默认目录（File）模式的 1:1 增量实时镜像写入。 */
     private static String mirrorToLocalDir(Context app, File rootDir) throws Exception {
+        return mirrorToLocalDirInternal(app, rootDir, true);
+    }
+
+    private static String mirrorToLocalDirInternal(Context app, File rootDir, boolean updatePrefs) throws Exception {
         if (!rootDir.exists()) rootDir.mkdirs();
         File mediaDir = new File(rootDir, "media");
         if (!mediaDir.exists()) mediaDir.mkdirs();
@@ -605,8 +691,17 @@ public final class LiveBackup {
 
             writeLocalFileAtomically(new File(rootDir, "records.json"), records.toString().getBytes(UTF8));
             writeLocalFileAtomically(new File(rootDir, "manifest.json"), manifest.toString().getBytes(UTF8));
-            prefs.lastAutoMirrorAt(now);
-            return "实时自动备份已开启（共 " + enArr.length() + " 条记录）";
+            String statusTxt = buildStatusNote(now, prefs.deviceName(), enArr.length(), nbArr.length(), neededMedia.size());
+            try {
+                writeLocalFileAtomically(new File(rootDir, "此刻-实时备份状态.txt"), statusTxt.getBytes(UTF8));
+            } catch (Exception ignored) {}
+            if (updatePrefs) {
+                prefs.lastAutoMirrorAt(now);
+                prefs.lastAutoMirrorCount(enArr.length());
+                prefs.lastAutoMirrorMediaCount(neededMedia.size());
+                prefs.lastAutoMirrorError("");
+            }
+            return "实时备份已核实落盘（共 " + enArr.length() + " 条记录、" + neededMedia.size() + " 个媒体文件）";
         } finally {
             db.close();
         }
