@@ -209,6 +209,7 @@ struct MenuNotebooksView: View {
                                         vm.prefs.notebookId = MomentConst.DEFAULT_NOTEBOOK
                                     }
                                     vm.sync.kick(manual: true)
+                                    BackupManager.triggerExternalMirrorIfEnabled()
                                     vm.reloadAll()
                                 }
                             }
@@ -232,6 +233,7 @@ struct MenuNotebooksView: View {
                 vm.db.addNotebook(nb)
                 vm.prefs.notebookId = nb.id
                 vm.sync.kick(manual: true)
+                BackupManager.triggerExternalMirrorIfEnabled()
                 vm.goTimelineReset()
             }
         }
@@ -244,6 +246,7 @@ struct MenuNotebooksView: View {
                     if !s.isEmpty {
                         vm.db.renameNotebook(nb.id, s)
                         vm.sync.kick(manual: true)
+                        BackupManager.triggerExternalMirrorIfEnabled()
                         vm.reloadAll()
                     }
                 }
@@ -514,7 +517,7 @@ struct SettingsHomeView: View {
                 Divider().padding(.leading, 15)
                 subRow("外观", MomentTheme.palette(vm.prefs.themeIndex).name) { vm.navigate(.subAppearance) }
                 Divider().padding(.leading, 15)
-                subRow("数据备份", vm.prefs.autoExternalBackup ? "防掉签自动双备份已开启" : "导出 / 导入 .zip 备份包") { vm.navigate(.subBackup) }
+                subRow("数据备份", vm.prefs.autoExternalBackup ? "实时自动备份已开启（\(vm.prefs.externalFolderName)）" : "开启免手动实时备份、导出或导入备份") { vm.navigate(.subBackup) }
                 Divider().padding(.leading, 15)
                 subRow("隐私", vm.prefs.isLockedEnabled ? "4 位 PIN 锁已启用" : "应用锁 PIN 与导出提醒") { vm.navigate(.subPrivacy) }
             }
@@ -555,7 +558,7 @@ struct SettingsHomeView: View {
                         Text("版本与更新记录")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(palette.ink)
-                        Text("此刻 iOS v2.3（与安卓 v2.3 协议同步）")
+                        Text("此刻 iOS v2.4（与安卓 v2.4 协议同步）")
                             .font(.system(size: 12))
                             .foregroundColor(palette.muted)
                     }
@@ -1243,6 +1246,7 @@ struct BackupSubView: View {
     @State private var showImportZipPicker = false
     @State private var showBindFolderPicker = false
     @State private var showRestoreFolderPicker = false
+    @State private var showRestoreChoice = false
 
     var palette: ThemePalette { vm.prefs.palette }
 
@@ -1253,18 +1257,18 @@ struct BackupSubView: View {
 
     var body: some View {
         SubPageScaffold(title: "数据备份", palette: palette, onBack: { vm.goBack() }) {
-            // 全能签专属：防掉签本地「文件」App 自动双保险
+            // 1:1 增量实时自动备份（免手动导出 + 防全能签掉签）
             VStack(alignment: .leading, spacing: 10) {
-                Text("🛡 全能签防掉签双保险（强烈建议开启）")
+                Text("⚡ 实时自动备份（推荐 · 免手动 · 防掉签）")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundColor(palette.accent)
-                Text("在 iPhone「文件 → 我的 iPhone」里指定一个外部文件夹，每次发记录或修改后都会自动镜像最新备份。万一证书掉签需要卸载重装，点一下「从外部文件夹一键恢复」即可 100% 找回全部记录与照片语音。")
+                Text("在 iPhone「文件 → 我的 iPhone」或「iCloud 云盘」里选一次外部文件夹，之后发布、修改、删除记录都会自动 1:1 增量同步进备份，无需再手动导出。彻底删除记录时，备份里的对应记录与照片视频原文件也会一并清理。")
                     .font(.system(size: 12))
                     .foregroundColor(palette.muted)
                     .lineSpacing(3)
 
                 if vm.prefs.autoExternalBackup && !vm.prefs.externalFolderName.isEmpty {
-                    Text("✓ 已绑定目录：「\(vm.prefs.externalFolderName)」" + (vm.prefs.lastExternalBackupAt > 0 ? " · 最近同步 \(MomentFmt.time(vm.prefs.lastExternalBackupAt))" : ""))
+                    Text("✓ 实时自动备份已开启 · 目录：「\(vm.prefs.externalFolderName)」" + (vm.prefs.lastExternalBackupAt > 0 ? "\n最近自动对齐：\(MomentFmt.full(vm.prefs.lastExternalBackupAt))" : ""))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(palette.ink)
                 }
@@ -1274,7 +1278,7 @@ struct BackupSubView: View {
                         vm.markTransientLeave()
                         showBindFolderPicker = true
                     } label: {
-                        Text(vm.prefs.autoExternalBackup ? "更换外部备份目录" : "选择外部文件夹开启自动备份")
+                        Text(vm.prefs.autoExternalBackup ? "更换实时备份目录" : "选择文件夹开启实时备份")
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity)
@@ -1283,10 +1287,14 @@ struct BackupSubView: View {
                     }
 
                     Button {
-                        vm.markTransientLeave()
-                        showRestoreFolderPicker = true
+                        if vm.prefs.autoExternalBackup && vm.prefs.externalBookmarkData != nil {
+                            showRestoreChoice = true
+                        } else {
+                            vm.markTransientLeave()
+                            showRestoreFolderPicker = true
+                        }
                     } label: {
-                        Text("一键恢复")
+                        Text("一键 1:1 还原")
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(palette.accent)
                             .padding(.horizontal, 14)
@@ -1294,9 +1302,37 @@ struct BackupSubView: View {
                             .background(RoundedRectangle(cornerRadius: 10).fill(palette.soft))
                     }
                 }
+
+                if vm.prefs.autoExternalBackup {
+                    Button("关闭实时自动备份（目录里已有备份保留不动）") {
+                        BackupManager.disableExternalMirror()
+                        vm.showToast("已关闭实时自动备份")
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(palette.muted)
+                    .padding(.top, 2)
+                }
             }
             .padding(14)
             .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
+            .confirmationDialog("一键从实时备份 1:1 还原", isPresented: $showRestoreChoice, titleVisibility: .visible) {
+                Button("从当前绑定目录「\(vm.prefs.externalFolderName)」还原") {
+                    do {
+                        let msg = try BackupManager.restoreFromBoundFolder()
+                        vm.profileChanged()
+                        vm.showToast(msg)
+                    } catch {
+                        vm.showToast("还原失败：\(error.localizedDescription)")
+                    }
+                }
+                Button("选择其它实时备份文件夹还原…") {
+                    vm.markTransientLeave()
+                    showRestoreFolderPicker = true
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将按实时备份目录里的最新状态（含修改记录与删除状态）完整 1:1 还原。")
+            }
 
             // 标准 .zip 导出导入（与安卓完全互通）
             VStack(alignment: .leading, spacing: 10) {
@@ -1358,9 +1394,9 @@ struct BackupSubView: View {
             DocumentPickerView(folderMode: true) { url in
                 guard let u = url else { return }
                 if BackupManager.bindExternalFolder(u) {
-                    vm.showToast("已开启防掉签自动双备份！")
+                    vm.showToast("已开启免手动实时自动备份！")
                 } else {
-                    vm.showToast("绑定目录失败，请换一个本地文件夹重试")
+                    vm.showToast("绑定目录失败，请换一个本地或 iCloud 文件夹重试")
                 }
             }
         }
@@ -1511,6 +1547,13 @@ struct AboutView: View {
     var palette: ThemePalette { vm.prefs.palette }
 
     private let history: [(String, String, [String])] = [
+        ("2026-12-03 09:50", "1:1 增量实时自动备份 · 改删同步变 · 免手动导出", [
+            "设置 → 数据备份全面升级为「1:1 增量实时自动备份」：只需首次选定一次外部文件夹（支持我的 iPhone 或 iCloud 云盘），全程免手动导出",
+            "发布记录、修改内容、移入暂弃箱、新建/重命名本子、换头像昵称、多设备同步后，后台自动增量对齐",
+            "媒体文件增量镜像：新增只拷新文件，绝不重复打包旧视频，丝滑不发热",
+            "严格 1:1 清理：在暂弃箱彻底删除或清空时，备份目录里对应的记录与照片/视频/语音原文件同步彻底删除",
+            "一键 1:1 还原：重装或换机后按备份目录最新状态完整还原，安卓与苹果实时备份目录结构 100% 互通"
+        ]),
         ("2026-12-01 13:50", "本人多机全量同步 · 外人分级权限 · 修改头像留痕 · NAS 接口", [
             "新增设备身份分类：「本人设备」自动同步并查看全部历史与新发记录，三四台手机/平板拿起任意一台随时记、全员实时对齐",
             "保留「外人设备」分级权限：添加或管理设备时可设为「外人 · 全部可看」或「外人 · 选择内容可看」，默认不可删不可改，单独授权才可改",
@@ -1532,10 +1575,10 @@ struct AboutView: View {
     var body: some View {
         SubPageScaffold(title: "版本与更新记录", palette: palette, onBack: { vm.goBack() }) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("此刻  v2.3 (iOS Native)")
+                Text("此刻  v2.4 (iOS Native)")
                     .font(.system(size: 22, weight: .bold))
                     .foregroundColor(palette.accent)
-                Text("内部版本 11 · 2026-12-01 构建")
+                Text("内部版本 12 · 2026-12-03 构建")
                     .font(.system(size: 12))
                     .foregroundColor(palette.muted)
                 Text("无需账号 · 无需服务器 · 数据只在这台设备和你授权的群里")

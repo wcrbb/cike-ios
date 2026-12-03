@@ -189,6 +189,7 @@ public class NotebooksPage extends LinearLayout {
                         h.db.addNotebook(n);
                         h.prefs.notebook(n.id);
                         Sync.get().kick(true);
+                        LiveBackup.trigger(getContext());
                         h.goTimeline();
                     }
                 }).show();
@@ -222,6 +223,7 @@ public class NotebooksPage extends LinearLayout {
                         if (!s.isEmpty()) {
                             h.db.renameNotebook(n.id, s);
                             Sync.get().kick(true);
+                            LiveBackup.trigger(getContext());
                         }
                         h.goNotebooks();
                     }
@@ -239,6 +241,7 @@ public class NotebooksPage extends LinearLayout {
                         if (n.id.equals(h.prefs.notebook()))
                             h.prefs.notebook(Db.DEFAULT_NOTEBOOK);
                         Sync.get().kick(true);
+                        LiveBackup.trigger(getContext());
                         h.goNotebooks();
                     }
                 }).show();

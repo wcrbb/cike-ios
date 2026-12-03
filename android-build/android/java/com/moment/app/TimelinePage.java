@@ -559,6 +559,7 @@ public class TimelinePage extends FrameLayout {
     }
 
     private boolean needsExport() {
+        if (h.prefs.autoMirrorEnabled()) return false;
         long t = h.prefs.lastExport();
         return t == 0 || System.currentTimeMillis() - t > 7L * 24 * 3600 * 1000;
     }

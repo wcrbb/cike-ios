@@ -45,6 +45,8 @@ public class MainActivity extends Activity {
     private boolean captureVideo;
     public static final int EXPORT_BACKUP = 201;
     public static final int IMPORT_BACKUP = 202;
+    public static final int BIND_MIRROR_DIR = 203;
+    public static final int RESTORE_MIRROR_DIR = 204;
     private static final int PERM_AUDIO = 301;
     private static final int PERM_LOCATION = 302;
     private static final int PERM_STORAGE = 303;
@@ -306,6 +308,7 @@ public class MainActivity extends Activity {
         Models.Entry fresh = db.entry(e.id);
         if (fresh != null && grant) Sync.get().queueEnvelope(fresh, deviceId);
         Sync.get().kick(true);
+        LiveBackup.trigger(this);
     }
 
     private void emit(String kind, String target, String payload) {
@@ -423,6 +426,7 @@ public class MainActivity extends Activity {
         GeoTasks.retry(this);
         Sync.get().queueForAllRecipients(e);
         if (prefs.autoSync()) Sync.get().kick(false);
+        LiveBackup.trigger(this);
     }
 
     // ---------- 修改已发布记录（本人设备均可改；外人须被单独授权，首次时间永不改变） ----------
@@ -482,6 +486,7 @@ public class MainActivity extends Activity {
         if (!author) db.markPendingEdit(e.id);   // 等作者来拉时把修改回传过去
         goTimeline();
         Sync.get().kick(true);
+        LiveBackup.trigger(this);
         toast(author ? "已保存修改 · 原稿完整保留"
                 : "已保存修改 · 原作者同步后其它设备会一起更新");
     }
@@ -495,6 +500,7 @@ public class MainActivity extends Activity {
         db.setEditPermission(e.id, editableTo, editAll);
         refresh();
         Sync.get().kick(true);
+        LiveBackup.trigger(this);
         toast("可修改权限已更新");
     }
 
@@ -523,6 +529,7 @@ public class MainActivity extends Activity {
             db.putDevice(dev);
         }
         Sync.get().kick(true);
+        LiveBackup.trigger(this);
         refresh();
     }
 
@@ -727,6 +734,7 @@ public class MainActivity extends Activity {
         emitPurgeEntry(e.id);
         refresh();
         Sync.get().kick(true);
+        LiveBackup.trigger(this);
         toast("已移到暂弃箱 · 可在暂弃箱恢复");
     }
 
@@ -741,11 +749,13 @@ public class MainActivity extends Activity {
             n++;
         }
         Sync.get().kick(true);
+        LiveBackup.trigger(this);
         toast("已把 " + n + " 条移到暂弃箱");
     }
 
     public void batchPin(java.util.List<String> ids, boolean on) {
         for (String id : ids) db.setPinned(id, on);
+        LiveBackup.trigger(this);
         toast(on ? "已批量置顶 " + ids.size() + " 条" : "已取消置顶 " + ids.size() + " 条");
     }
 
@@ -754,6 +764,7 @@ public class MainActivity extends Activity {
     public void togglePin(Models.Entry e, boolean currentlyPinned) {
         db.setPinned(e.id, !currentlyPinned);
         refresh();
+        LiveBackup.trigger(this);
         toast(currentlyPinned ? "已取消置顶" : "已置顶到最上面");
     }
 
@@ -764,6 +775,7 @@ public class MainActivity extends Activity {
         db.setState(e.id, Models.FINAL, System.currentTimeMillis());
         refresh();
         Sync.get().kick(true);
+        LiveBackup.trigger(this);
         toast("已恢复，回到原来的时间位置");
     }
 
@@ -772,14 +784,15 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("彻底删除？")
                 .setMessage("会连语音、照片、视频原文件一起删掉，无法恢复，"
-                        + "之后导出的备份也不再包含它。")
+                        + "实时备份目录里对应的记录与原文件也会同步彻底删掉。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("彻底删除", new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface d, int w) {
                         db.hardDelete(e.id);
                         store.deleteFiles(e);
                         refresh();
-                        toast("已彻底删除");
+                        LiveBackup.trigger(MainActivity.this);
+                        toast("已彻底删除（实时备份已同步清理）");
                     }
                 }).show();
     }
@@ -790,7 +803,7 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("清空暂弃箱？")
                 .setMessage("将永久删除 " + es.size() + " 条记录及其语音、照片、视频原文件，"
-                        + "之后导出的备份也不再包含它们。此操作无法撤销。")
+                        + "实时备份目录里也会同步彻底清理。此操作无法撤销。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("清空", new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface d, int w) {
@@ -799,7 +812,8 @@ public class MainActivity extends Activity {
                             store.deleteFiles(e);
                         }
                         refresh();
-                        toast("暂弃箱已清空");
+                        LiveBackup.trigger(MainActivity.this);
+                        toast("暂弃箱已清空（实时备份已同步清理）");
                     }
                 }).show();
     }
@@ -980,6 +994,95 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 选定一个手机外部文件夹开启 1:1 增量实时备份（只需选这一次）。 */
+    public void bindLiveBackupFolder() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            markTransient();
+            startActivityForResult(i, BIND_MIRROR_DIR);
+        } catch (Exception e) {
+            toast("这台设备不支持文件夹授权选择器");
+        }
+    }
+
+    /** 一键从实时备份目录 1:1 完整还原（若当前已绑定目录可直接还原，也可重新选择目录还原）。 */
+    public void askRestoreLiveBackup() {
+        if (prefs.autoMirrorEnabled()) {
+            String dirName = prefs.autoMirrorFolderName();
+            CharSequence[] items = new CharSequence[]{
+                    "从当前绑定目录还原（「" + (dirName.isEmpty() ? "已选文件夹" : dirName) + "」）",
+                    "选择另一个实时备份文件夹还原…"
+            };
+            Dlg.list(this, "一键从实时备份还原", items, new Dlg.OnPick() {
+                @Override public void onPick(int which) {
+                    if (which == 0) confirmRestoreFromUri(Uri.parse(prefs.autoMirrorTreeUri()), false);
+                    else pickFolderForRestore();
+                }
+            });
+        } else {
+            pickFolderForRestore();
+        }
+    }
+
+    private void pickFolderForRestore() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            markTransient();
+            startActivityForResult(i, RESTORE_MIRROR_DIR);
+        } catch (Exception e) {
+            toast("这台设备不支持文件夹选择器");
+        }
+    }
+
+    private void confirmRestoreFromUri(final Uri treeUri, final boolean alsoBind) {
+        new AlertDialog.Builder(this)
+                .setTitle("从实时备份 1:1 还原？")
+                .setMessage("将按该实时备份文件夹里的最新状态完整还原（包含全部记录、修改记录、本子、暂弃箱及删除状态）。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("立即还原", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        toast("正在从实时备份还原…");
+                        new Thread(new Runnable() {
+                            @Override public void run() {
+                                try {
+                                    final String msg = LiveBackup.restoreFromTree(MainActivity.this, treeUri);
+                                    if (alsoBind) {
+                                        prefs.autoMirrorTreeUri(treeUri.toString());
+                                        prefs.autoMirrorFolderName(LiveBackup.resolveTreeDisplayName(MainActivity.this, treeUri));
+                                        prefs.autoMirrorEnabled(true);
+                                        prefs.lastAutoMirrorAt(System.currentTimeMillis());
+                                    }
+                                    runOnUiThread(new Runnable() {
+                                        @Override public void run() {
+                                            toast(msg);
+                                            profileChanged();
+                                        }
+                                    });
+                                } catch (final Exception ex) {
+                                    runOnUiThread(new Runnable() {
+                                        @Override public void run() {
+                                            toast("还原失败：" + ex.getMessage());
+                                        }
+                                    });
+                                }
+                            }
+                        }).start();
+                    }
+                }).show();
+    }
+
+    public void disableLiveBackup() {
+        prefs.autoMirrorEnabled(false);
+        toast("已关闭实时自动备份（文件夹里已有备份保留不动）");
+        refresh();
+    }
+
     @Override
     protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
@@ -1014,6 +1117,39 @@ public class MainActivity extends Activity {
                     }
                 }
             }).start();
+            return;
+        }
+        if (code == BIND_MIRROR_DIR) {
+            if (u == null) return;
+            try {
+                getContentResolver().takePersistableUriPermission(u,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            } catch (Exception ignored) {}
+            prefs.autoMirrorTreeUri(u.toString());
+            final String folderName = LiveBackup.resolveTreeDisplayName(this, u);
+            prefs.autoMirrorFolderName(folderName);
+            prefs.autoMirrorEnabled(true);
+            toast("已绑定「" + folderName + "」· 正在执行首次实时备份…");
+            refresh();
+            LiveBackup.mirrorImmediate(this, new LiveBackup.Callback() {
+                @Override public void done(final boolean ok, final String msg) {
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            toast(msg);
+                            refresh();
+                        }
+                    });
+                }
+            });
+            return;
+        }
+        if (code == RESTORE_MIRROR_DIR) {
+            if (u == null) return;
+            try {
+                getContentResolver().takePersistableUriPermission(u,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            } catch (Exception ignored) {}
+            confirmRestoreFromUri(u, true);
             return;
         }
         if (code == IMPORT_BACKUP) {
@@ -1094,6 +1230,7 @@ public class MainActivity extends Activity {
                     @Override public void onClick(android.content.DialogInterface d, int w) {
                         String s = et.getText().toString().trim();
                         db.setAddress(e.id, s);
+                        LiveBackup.trigger(MainActivity.this);
                         toast(s.isEmpty() ? "已清除地名" : "已记下地名");
                         refresh();
                     }
@@ -1113,6 +1250,7 @@ public class MainActivity extends Activity {
                     return;
                 }
                 db.setAddress(e.id, place.trim());
+                LiveBackup.trigger(MainActivity.this);
                 toast("地名：" + place.trim());
                 refresh();
             }
@@ -1182,6 +1320,7 @@ public class MainActivity extends Activity {
         }
         refresh();
         Sync.get().kick(true);
+        LiveBackup.trigger(this);
     }
 
     private void applyVisibility(final Models.Entry e, String vis, String sharedTo) {
@@ -1237,6 +1376,7 @@ public class MainActivity extends Activity {
         toast("权限已更新");
         refresh();
         Sync.get().kick(true);
+        LiveBackup.trigger(this);
     }
 
     public void toast(String s) {

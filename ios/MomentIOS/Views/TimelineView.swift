@@ -133,6 +133,7 @@ struct TimelineView: View {
                     let s = customPlaceInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     vm.db.setAddress(e.id, address: s)
                     vm.reloadAll()
+                    BackupManager.triggerExternalMirrorIfEnabled()
                     vm.showToast(s.isEmpty ? "已清除地名" : "已记下地名")
                 }
                 renamingPlaceEntry = nil
@@ -270,6 +271,7 @@ struct TimelineView: View {
     }
 
     private var shouldRemindExport: Bool {
+        if vm.prefs.autoExternalBackup { return false }
         guard vm.prefs.remindExport, !vm.entries.isEmpty else { return false }
         let last = max(vm.prefs.lastExportAt, vm.prefs.lastExternalBackupAt)
         return last == 0 || (MomentPayload.nowMs() - last > 7 * 24 * 3600 * 1000)
@@ -600,6 +602,7 @@ struct TimelineView: View {
             if let p = place, !p.isEmpty {
                 vm.db.setAddress(e.id, address: p)
                 vm.reloadAll()
+                BackupManager.triggerExternalMirrorIfEnabled()
                 vm.showToast("地名：\(p)")
             } else {
                 vm.showToast("没解析出来，可以手动命名")

@@ -740,6 +740,12 @@ final class MomentDB {
         sqlite3_finalize(stmt)
     }
 
+    func clearAllPins() {
+        lock.lock()
+        defer { lock.unlock() }
+        exec("DELETE FROM local_flags;")
+    }
+
     func setPinnedAt(_ id: String, at: Int64) {
         guard at > 0 && hasEntry(id) else { return }
         lock.lock()

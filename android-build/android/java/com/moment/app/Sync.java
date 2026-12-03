@@ -560,6 +560,7 @@ public final class Sync {
                 }
                 prefs.lastSyncAt(System.currentTimeMillis());
                 if (dirtyAny) {
+                    LiveBackup.trigger(app);
                     state("已收到新内容 · " + Fmt.time(prefs.lastSyncAt()));
                 }
             }
@@ -684,6 +685,7 @@ public final class Sync {
             d.close();
             prefs.lastRevSent(hi);
             prefs.peerRev(second.id, hi);
+            if (dirtyAny) LiveBackup.trigger(app);
             state(dirtyAny ? "已收到新内容 · " + Fmt.time(prefs.lastSyncAt())
                     : "已同步 · " + Fmt.time(prefs.lastSyncAt()));
         } catch (Exception e) {
@@ -1502,6 +1504,7 @@ public final class Sync {
                             relayDirty = RelaySync.syncOnce(app);
                             relayOk = true;
                             if (relayDirty) {
+                                LiveBackup.trigger(app);
                                 state("已收到新内容 · NAS/服务器已同步 " + Fmt.time(prefs.lastSyncAt()));
                             }
                         } catch (Exception e) {

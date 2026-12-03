@@ -27,6 +27,24 @@ public final class Prefs {
     public boolean remindExport() { return p.getBoolean("remind_export", true); }
     public void remindExport(boolean b) { p.edit().putBoolean("remind_export", b).apply(); }
 
+    // ---------- 外部目录 1:1 增量实时自动备份（SAF 持久授权） ----------
+    public boolean autoMirrorEnabled() {
+        return p.getBoolean("auto_mirror_enabled", false) && !autoMirrorTreeUri().isEmpty();
+    }
+    public void autoMirrorEnabled(boolean b) {
+        p.edit().putBoolean("auto_mirror_enabled", b).apply();
+    }
+    public String autoMirrorTreeUri() { return p.getString("auto_mirror_tree_uri", ""); }
+    public void autoMirrorTreeUri(String u) {
+        p.edit().putString("auto_mirror_tree_uri", u == null ? "" : u).apply();
+    }
+    public String autoMirrorFolderName() { return p.getString("auto_mirror_folder_name", ""); }
+    public void autoMirrorFolderName(String n) {
+        p.edit().putString("auto_mirror_folder_name", n == null ? "" : n).apply();
+    }
+    public long lastAutoMirrorAt() { return p.getLong("last_auto_mirror_at", 0L); }
+    public void lastAutoMirrorAt(long t) { p.edit().putLong("last_auto_mirror_at", t).apply(); }
+
     /** 0 = B 默认；1..5 = 五套概念主题。只影响绘制层。 */
     public int theme() { return p.getInt("theme", 0); }
     public void theme(int i) { p.edit().putInt("theme", i).apply(); }

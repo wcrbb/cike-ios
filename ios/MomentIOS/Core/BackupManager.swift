@@ -1,31 +1,31 @@
 import Foundation
 
-/// 完整备份导出/导入（与安卓 Backup.java 100% 互通）+ 全能签防掉签「文件」App 外部目录自动双备份
+/// 完整备份导出/导入（与安卓 Backup.java / LiveBackup.java 100% 互通）
+/// + 1:1 增量实时外部文件夹自动备份（方案 1：发布/修改/暂弃箱/彻底删除实时同步，免手动导出）
 enum BackupManager {
     static let FORMAT = "moment-backup"
     static let VERSION = 2
-    static let AUTO_BACKUP_FILENAME = "此刻-防掉签自动实时备份.zip"
+    static let LEGACY_AUTO_ZIP = "此刻-防掉签自动实时备份.zip"
 
+    private static let mirrorQueue = DispatchQueue(label: "com.moment.livebackup", qos: .utility)
+    private static let stateLock = NSLock()
+    private static var mirrorPending = false
+    private static var mirrorRunning = false
+
+    // MARK: - 手动导出 / 导入单个 .zip 备份包
     static func exportZip(to destURL: URL) throws -> String {
         let db = MomentDB.shared
         let store = MediaStore.shared
         let prefs = MomentPrefs.shared
 
         let all = db.allForBackup()
-        let nbs = db.notebooks()
+        let nbs = db.allNotebooks()
 
-        let nbArr: [[String: Any]] = nbs.map { n in
-            [
-                "id": n.id,
-                "name": n.name,
-                "created_at": n.createdAt,
-                "deleted": n.deleted
-            ]
-        }
+        let nbArr: [[String: Any]] = nbs.map { MomentPayload.notebookDict($0) }
 
         var mediaNames = Set<String>()
         var enArr: [[String: Any]] = []
-        for e in all {
+        for e in all where e.state != MomentConst.PENDING {
             enArr.append(MomentPayload.entryDict(e, includeOrigin: true))
             for a in e.allMediaAtts {
                 let fn = a.fileName
@@ -56,7 +56,7 @@ enum BackupManager {
             "app": "此刻",
             "created_at": MomentPayload.nowMs(),
             "device_id": prefs.deviceId,
-            "entries": all.count,
+            "entries": enArr.count,
             "media_files": mediaNames.count,
             "schema_version": 2,
             "excludes": "pin,amap_key,identity,device_roster,transfer_code"
@@ -83,7 +83,7 @@ enum BackupManager {
         DispatchQueue.main.async {
             prefs.lastExportAt = MomentPayload.nowMs()
         }
-        return "已导出 \(all.count) 条记录、\(mediaNames.count) 个原文件"
+        return "已导出 \(enArr.count) 条记录、\(mediaNames.count) 个原文件"
     }
 
     static func importZip(from sourceURL: URL) throws -> String {
@@ -109,7 +109,6 @@ enum BackupManager {
             checks = parsed
         }
 
-        // 校验全部媒体文件 SHA-256
         var mediaMap: [String: Data] = [:]
         for (path, data) in files where path.hasPrefix("media/") {
             let fn = (path as NSString).lastPathComponent
@@ -128,14 +127,9 @@ enum BackupManager {
 
         if let nbs = records["notebooks"] as? [[String: Any]] {
             for o in nbs {
-                guard let id = o["id"] as? String else { continue }
-                let nb = NotebookItem(
-                    id: id,
-                    name: (o["name"] as? String) ?? "未命名",
-                    createdAt: MomentPayload.int64Val(o["created_at"]),
-                    deleted: MomentPayload.intVal(o["deleted"])
-                )
-                db.addNotebook(nb)
+                if let nb = MomentPayload.parseNotebook(o) {
+                    db.addNotebook(nb)
+                }
             }
         }
 
@@ -143,7 +137,6 @@ enum BackupManager {
         if let ens = records["entries"] as? [[String: Any]] {
             for o in ens {
                 guard var e = MomentPayload.parseEntry(o), !db.hasEntry(e.id) else { continue }
-                // 写入原稿及所有历史修改版本的媒体原文件
                 for i in e.atts.indices {
                     let fn = e.atts[i].fileName
                     if let mdata = mediaMap[fn] {
@@ -193,7 +186,7 @@ enum BackupManager {
         return "已导入 \(added) 条新记录、\(mediaMap.count) 个媒体文件（已有记录未覆盖）"
     }
 
-    // MARK: - 全能签防掉签双保险：iPhone「文件」App 外部文件夹安全书签自动镜像
+    // MARK: - 1:1 增量实时备份目录（方案 1：新增只拷新文件、彻底删除同步物理清理、免手动）
     static func bindExternalFolder(_ folderURL: URL) -> Bool {
         let accessed = folderURL.startAccessingSecurityScopedResource()
         defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
@@ -208,40 +201,277 @@ enum BackupManager {
         return true
     }
 
+    static func disableExternalMirror() {
+        let prefs = MomentPrefs.shared
+        prefs.autoExternalBackup = false
+    }
+
     static func triggerExternalMirrorIfEnabled() {
         let prefs = MomentPrefs.shared
-        guard prefs.autoExternalBackup, let bdata = prefs.externalBookmarkData else { return }
-        DispatchQueue.global(qos: .utility).async {
-            var stale = false
-            guard let folderURL = try? URL(resolvingBookmarkData: bdata, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
-                return
-            }
-            if stale, let fresh = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
-                DispatchQueue.main.async { prefs.externalBookmarkData = fresh }
-            }
-            let accessed = folderURL.startAccessingSecurityScopedResource()
-            defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
-            let target = folderURL.appendingPathComponent(AUTO_BACKUP_FILENAME)
-            if (try? exportZip(to: target)) != nil {
-                DispatchQueue.main.async {
-                    prefs.lastExternalBackupAt = MomentPayload.nowMs()
+        guard prefs.autoExternalBackup, prefs.externalBookmarkData != nil else { return }
+
+        stateLock.lock()
+        mirrorPending = true
+        if mirrorRunning {
+            stateLock.unlock()
+            return
+        }
+        mirrorRunning = true
+        stateLock.unlock()
+
+        mirrorQueue.async {
+            while true {
+                stateLock.lock()
+                if !mirrorPending {
+                    mirrorRunning = false
+                    stateLock.unlock()
+                    return
                 }
+                mirrorPending = false
+                stateLock.unlock()
+
+                guard MomentPrefs.shared.autoExternalBackup,
+                      let bdata = MomentPrefs.shared.externalBookmarkData else { continue }
+                var stale = false
+                guard let folderURL = try? URL(resolvingBookmarkData: bdata, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+                    continue
+                }
+                if stale, let fresh = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                    DispatchQueue.main.async { MomentPrefs.shared.externalBookmarkData = fresh }
+                }
+                let accessed = folderURL.startAccessingSecurityScopedResource()
+                defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
+                try? mirrorDirectoryNow(to: folderURL)
             }
         }
     }
 
+    @discardableResult
+    static func mirrorDirectoryNow(to folderURL: URL) throws -> String {
+        let fm = FileManager.default
+        let db = MomentDB.shared
+        let store = MediaStore.shared
+        let prefs = MomentPrefs.shared
+
+        let all = db.allForBackup()
+        let nbs = db.allNotebooks()
+        let nbArr: [[String: Any]] = nbs.map { MomentPayload.notebookDict($0) }
+
+        var neededMedia = Set<String>()
+        var enArr: [[String: Any]] = []
+        for e in all where e.state != MomentConst.PENDING {
+            enArr.append(MomentPayload.entryDict(e, includeOrigin: true))
+            for a in e.allMediaAtts {
+                let fn = a.fileName
+                if !fn.isEmpty && fm.fileExists(atPath: store.fileURL(fn).path) {
+                    neededMedia.insert(fn)
+                }
+            }
+        }
+
+        let pinArr: [[String: Any]] = db.pinnedMap().map { k, v in ["id": k, "at": v] }
+        let profile: [String: Any] = [
+            "name": prefs.deviceName,
+            "avatar": prefs.avatar,
+            "profile_rev": prefs.profileRev
+        ]
+
+        let records: [String: Any] = [
+            "schema": VERSION,
+            "notebooks": nbArr,
+            "entries": enArr,
+            "pinned": pinArr,
+            "profile": profile
+        ]
+
+        let now = MomentPayload.nowMs()
+        let manifest: [String: Any] = [
+            "format": FORMAT,
+            "mode": "live-mirror-v1",
+            "version": VERSION,
+            "app": "此刻",
+            "created_at": now,
+            "updated_at": now,
+            "device_id": prefs.deviceId,
+            "entries": enArr.count,
+            "media_files": neededMedia.count,
+            "schema_version": 2
+        ]
+
+        // 1. 确保 media/ 子目录存在
+        let mediaDirURL = folderURL.appendingPathComponent("media", isDirectory: true)
+        try fm.createDirectory(at: mediaDirURL, withIntermediateDirectories: true)
+
+        // 2. 增量复制新增媒体原文件（已存在且大小一致的直接跳过，绝不重复拷贝大视频）
+        for fn in neededMedia {
+            let src = store.fileURL(fn)
+            let dst = mediaDirURL.appendingPathComponent(fn)
+            let srcSize = (try? fm.attributesOfItem(atPath: src.path)[.size] as? UInt64) ?? 0
+            let dstSize = (try? fm.attributesOfItem(atPath: dst.path)[.size] as? UInt64) ?? 0
+            if dstSize > 0 && dstSize == srcSize {
+                continue
+            }
+            if fm.fileExists(atPath: dst.path) {
+                try? fm.removeItem(at: dst)
+            }
+            try? fm.copyItem(at: src, to: dst)
+        }
+
+        // 3. 方案 1 严格 1:1 清理：在暂弃箱彻底删除/清空后，备份目录里的无用媒体文件也同步彻底删除
+        if let existingUrls = try? fm.contentsOfDirectory(at: mediaDirURL, includingPropertiesForKeys: nil) {
+            for fileUrl in existingUrls {
+                let fn = fileUrl.lastPathComponent
+                if !neededMedia.contains(fn) {
+                    try? fm.removeItem(at: fileUrl)
+                }
+            }
+        }
+
+        // 4. 原子写入 records.json 与 manifest.json
+        let recordsData = try JSONSerialization.data(withJSONObject: records)
+        let manifestData = try JSONSerialization.data(withJSONObject: manifest)
+        try recordsData.write(to: folderURL.appendingPathComponent("records.json"), options: .atomic)
+        try manifestData.write(to: folderURL.appendingPathComponent("manifest.json"), options: .atomic)
+
+        // 若目录中遗留旧版单包备份文件，清理释放空间
+        let legacyZip = folderURL.appendingPathComponent(LEGACY_AUTO_ZIP)
+        if fm.fileExists(atPath: legacyZip.path) {
+            try? fm.removeItem(at: legacyZip)
+        }
+
+        DispatchQueue.main.async {
+            prefs.lastExternalBackupAt = now
+        }
+        return "实时备份已同步（\(enArr.count) 条记录）"
+    }
+
+    /// 从当前已绑定的实时备份目录直接 1:1 还原（无需重选文件夹）
+    static func restoreFromBoundFolder() throws -> String {
+        guard let bdata = MomentPrefs.shared.externalBookmarkData else {
+            throw NSError(domain: "MomentBackup", code: 10, userInfo: [NSLocalizedDescriptionKey: "尚未绑定实时备份目录，请选择文件夹还原"])
+        }
+        var stale = false
+        guard let folderURL = try? URL(resolvingBookmarkData: bdata, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+            throw NSError(domain: "MomentBackup", code: 11, userInfo: [NSLocalizedDescriptionKey: "原备份目录授权已失效，请重新选择该文件夹还原"])
+        }
+        return try restoreFromExternalFolder(folderURL)
+    }
+
+    /// 从选定的实时备份目录 1:1 完整还原（同时兼容旧版 .zip 备份目录）
     static func restoreFromExternalFolder(_ folderURL: URL) throws -> String {
         let accessed = folderURL.startAccessingSecurityScopedResource()
         defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
-        let autoFile = folderURL.appendingPathComponent(AUTO_BACKUP_FILENAME)
-        if FileManager.default.fileExists(atPath: autoFile.path) {
-            return try importZip(from: autoFile)
+
+        let fm = FileManager.default
+        let manifestURL = folderURL.appendingPathComponent("manifest.json")
+        let recordsURL = folderURL.appendingPathComponent("records.json")
+
+        if fm.fileExists(atPath: manifestURL.path) && fm.fileExists(atPath: recordsURL.path) {
+            let mData = try Data(contentsOf: manifestURL)
+            guard let manifest = try? JSONSerialization.jsonObject(with: mData) as? [String: Any],
+                  (manifest["format"] as? String) == FORMAT else {
+                throw NSError(domain: "MomentBackup", code: 7, userInfo: [NSLocalizedDescriptionKey: "备份目录格式不匹配"])
+            }
+            let rData = try Data(contentsOf: recordsURL)
+            guard let records = try? JSONSerialization.jsonObject(with: rData) as? [String: Any] else {
+                throw NSError(domain: "MomentBackup", code: 8, userInfo: [NSLocalizedDescriptionKey: "无法读取 records.json"])
+            }
+
+            let db = MomentDB.shared
+            let store = MediaStore.shared
+            let prefs = MomentPrefs.shared
+
+            // 1. 补齐缺失媒体原文件
+            var restoredMedia = 0
+            let mediaDirURL = folderURL.appendingPathComponent("media", isDirectory: true)
+            if let files = try? fm.contentsOfDirectory(at: mediaDirURL, includingPropertiesForKeys: [.fileSizeKey]) {
+                for src in files {
+                    let fn = src.lastPathComponent
+                    guard !fn.isEmpty else { continue }
+                    let dst = store.mediaDir.appendingPathComponent(fn)
+                    let srcSz = (try? fm.attributesOfItem(atPath: src.path)[.size] as? UInt64) ?? 0
+                    let dstSz = (try? fm.attributesOfItem(atPath: dst.path)[.size] as? UInt64) ?? 0
+                    if dstSz > 0 && (srcSz == 0 || dstSz == srcSz) { continue }
+                    if fm.fileExists(atPath: dst.path) { try? fm.removeItem(at: dst) }
+                    if (try? fm.copyItem(at: src, to: dst)) != nil {
+                        restoredMedia += 1
+                    }
+                }
+            }
+
+            // 2. 1:1 对齐本子
+            var backupBookIds = Set<String>()
+            if let nbs = records["notebooks"] as? [[String: Any]] {
+                for o in nbs {
+                    if let nb = MomentPayload.parseNotebook(o) {
+                        db.mergeNotebook(nb)
+                        backupBookIds.insert(nb.id)
+                    }
+                }
+            }
+            for localNb in db.allNotebooks() where localNb.id != MomentConst.DEFAULT_NOTEBOOK && !backupBookIds.contains(localNb.id) {
+                db.deleteNotebook(localNb.id)
+            }
+            if db.notebooks().isEmpty {
+                DispatchQueue.main.async { prefs.notebookId = MomentConst.DEFAULT_NOTEBOOK }
+            }
+
+            // 3. 1:1 对齐全部记录（新增、修改、暂弃箱、以及已在备份中彻底删除的记录）
+            var backupEntryIds = Set<String>()
+            var restoredEntries = 0
+            if let ens = records["entries"] as? [[String: Any]] {
+                for o in ens {
+                    guard var e = MomentPayload.parseEntry(o) else { continue }
+                    if e.deviceId == prefs.deviceId { e.origin = 0 }
+                    for i in e.atts.indices { e.atts[i].path = e.atts[i].fileName }
+                    for r in e.revisions.indices {
+                        for a in e.revisions[r].atts.indices {
+                            e.revisions[r].atts[a].path = e.revisions[r].atts[a].fileName
+                        }
+                    }
+                    if e.rev <= 0 { e.rev = db.nextRev() }
+                    db.saveEdit(e)
+                    backupEntryIds.insert(e.id)
+                    restoredEntries += 1
+                }
+            }
+            for local in db.allForBackup() where !backupEntryIds.contains(local.id) {
+                db.hardDelete(local.id)
+                store.deleteUnusedFiles(local, db: db)
+            }
+
+            // 4. 1:1 对齐置顶与本机资料
+            db.clearAllPins()
+            if let pins = records["pinned"] as? [[String: Any]] {
+                for p in pins {
+                    if let id = p["id"] as? String {
+                        db.setPinnedAt(id, at: MomentPayload.int64Val(p["at"]))
+                    }
+                }
+            }
+
+            if let prof = records["profile"] as? [String: Any] {
+                let name = (prof["name"] as? String) ?? ""
+                let avatar = (prof["avatar"] as? String) ?? ""
+                DispatchQueue.main.async {
+                    if !name.isEmpty { prefs.deviceName = name }
+                    if !avatar.isEmpty { prefs.avatar = avatar }
+                    if !name.isEmpty || !avatar.isEmpty { prefs.bumpProfileRev() }
+                }
+            }
+
+            return "已 1:1 完整还原 \(restoredEntries) 条记录" + (restoredMedia > 0 ? "（补回 \(restoredMedia) 个媒体文件）" : "")
         }
-        // 若目录内有用户手动导出的最新 .zip 也支持自动找到恢复
-        if let items = try? FileManager.default.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: [.contentModificationDateKey]),
+
+        // 兼容旧版目录里的单文件 .zip
+        let legacyFile = folderURL.appendingPathComponent(LEGACY_AUTO_ZIP)
+        if fm.fileExists(atPath: legacyFile.path) {
+            return try importZip(from: legacyFile)
+        }
+        if let items = try? fm.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: nil),
            let latestZip = items.filter({ $0.pathExtension.lowercased() == "zip" }).first {
             return try importZip(from: latestZip)
         }
-        throw NSError(domain: "MomentBackup", code: 6, userInfo: [NSLocalizedDescriptionKey: "所选文件夹里没找到「此刻」备份文件"])
+        throw NSError(domain: "MomentBackup", code: 6, userInfo: [NSLocalizedDescriptionKey: "所选文件夹里没找到「此刻」实时备份"])
     }
 }

@@ -669,6 +669,10 @@ public final class Db extends SQLiteOpenHelper {
         }
     }
 
+    public void clearAllPins() {
+        getWritableDatabase().delete(T_FLAG, null, null);
+    }
+
     /** 备份还原：保留原来的置顶先后。 */
     public void setPinnedAt(String id, long at) {
         if (at <= 0 || !hasEntry(id)) return;

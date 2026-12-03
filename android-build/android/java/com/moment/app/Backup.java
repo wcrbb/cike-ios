@@ -212,7 +212,7 @@ public final class Backup {
         return "已导入 " + added + " 条新记录、" + mediaCount + " 个媒体文件（已有记录未覆盖）";
     }
 
-    private static JSONObject entryJson(Models.Entry e) throws Exception {
+    static JSONObject entryJson(Models.Entry e) throws Exception {
         JSONObject o = new JSONObject();
         o.put("id", e.id);
         o.put("notebook_id", e.notebookId);
@@ -262,7 +262,7 @@ public final class Backup {
         return o;
     }
 
-    private static Models.Entry parseEntry(JSONObject o) throws Exception {
+    static Models.Entry parseEntry(JSONObject o) throws Exception {
         Models.Entry e = new Models.Entry();
         e.id = o.getString("id");
         e.notebookId = o.optString("notebook_id", Db.DEFAULT_NOTEBOOK);
