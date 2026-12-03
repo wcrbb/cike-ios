@@ -517,7 +517,9 @@ struct SettingsHomeView: View {
                 Divider().padding(.leading, 15)
                 subRow("外观", MomentTheme.palette(vm.prefs.themeIndex).name) { vm.navigate(.subAppearance) }
                 Divider().padding(.leading, 15)
-                subRow("数据备份", vm.prefs.autoExternalBackup ? "实时自动备份已开启（\(vm.prefs.externalFolderName)）" : "开启免手动实时备份、导出或导入备份") { vm.navigate(.subBackup) }
+                subRow("数据备份", vm.prefs.autoExternalBackup
+                       ? (BackupManager.isUsingCustomFolder ? "实时自动备份已开启（\(vm.prefs.externalFolderName)）" : "实时自动备份已开启（默认目录）")
+                       : "一键开启免手动实时备份、导出或导入备份") { vm.navigate(.subBackup) }
                 Divider().padding(.leading, 15)
                 subRow("隐私", vm.prefs.isLockedEnabled ? "4 位 PIN 锁已启用" : "应用锁 PIN 与导出提醒") { vm.navigate(.subPrivacy) }
             }
@@ -558,7 +560,7 @@ struct SettingsHomeView: View {
                         Text("版本与更新记录")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(palette.ink)
-                        Text("此刻 iOS v2.4（与安卓 v2.4 协议同步）")
+                        Text("此刻 iOS v2.5（与安卓 v2.5 协议同步）")
                             .font(.system(size: 12))
                             .foregroundColor(palette.muted)
                     }
@@ -1243,10 +1245,15 @@ struct AppearanceSubView: View {
 struct BackupSubView: View {
     @ObservedObject var vm: AppViewModel
     @State private var exportingURL: IdentifiableURL? = nil
-    @State private var showImportZipPicker = false
-    @State private var showBindFolderPicker = false
-    @State private var showRestoreFolderPicker = false
     @State private var showRestoreChoice = false
+    @State private var activeImporter: ImporterPurpose? = nil
+    @State private var showSystemImporter = false
+
+    enum ImporterPurpose {
+        case bindFolder
+        case restoreFolder
+        case importZip
+    }
 
     var palette: ThemePalette { vm.prefs.palette }
 
@@ -1255,30 +1262,66 @@ struct BackupSubView: View {
         let url: URL
     }
 
+    private var importerAllowedTypes: [UTType] {
+        switch activeImporter {
+        case .importZip:
+            return [.zip, .archive, .data]
+        case .bindFolder, .restoreFolder, .none:
+            return [.folder]
+        }
+    }
+
     var body: some View {
         SubPageScaffold(title: "数据备份", palette: palette, onBack: { vm.goBack() }) {
-            // 1:1 增量实时自动备份（免手动导出 + 防全能签掉签）
-            VStack(alignment: .leading, spacing: 10) {
-                Text("⚡ 实时自动备份（推荐 · 免手动 · 防掉签）")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(palette.accent)
-                Text("在 iPhone「文件 → 我的 iPhone」或「iCloud 云盘」里选一次外部文件夹，之后发布、修改、删除记录都会自动 1:1 增量同步进备份，无需再手动导出。彻底删除记录时，备份里的对应记录与照片视频原文件也会一并清理。")
-                    .font(.system(size: 12))
-                    .foregroundColor(palette.muted)
-                    .lineSpacing(3)
+            // 1:1 增量实时自动备份（一键开关直开 + 可选外部/iCloud 文件夹防掉签）
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle(isOn: Binding(
+                    get: { vm.prefs.autoExternalBackup },
+                    set: { on in
+                        if on {
+                            BackupManager.enableDefaultMirror()
+                            vm.showToast("✓ 实时自动备份已开启！")
+                        } else {
+                            BackupManager.disableExternalMirror()
+                            vm.showToast("已关闭实时自动备份")
+                        }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("⚡ 开启实时自动备份")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(palette.ink)
+                        Text("打开开关即生效，发布、修改、删除都会自动 1:1 实时同步")
+                            .font(.system(size: 12))
+                            .foregroundColor(palette.muted)
+                    }
+                }
+                .tint(palette.accent)
 
-                if vm.prefs.autoExternalBackup && !vm.prefs.externalFolderName.isEmpty {
-                    Text("✓ 实时自动备份已开启 · 目录：「\(vm.prefs.externalFolderName)」" + (vm.prefs.lastExternalBackupAt > 0 ? "\n最近自动对齐：\(MomentFmt.full(vm.prefs.lastExternalBackupAt))" : ""))
+                Divider()
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(BackupManager.currentLocationLabel)
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(palette.ink)
+                        .foregroundColor(vm.prefs.autoExternalBackup ? palette.accent : palette.muted)
+                    if vm.prefs.autoExternalBackup && vm.prefs.lastExternalBackupAt > 0 {
+                        Text("最近实时同步：\(MomentFmt.full(vm.prefs.lastExternalBackupAt))")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.muted)
+                    }
+                    Text("提示：默认目录随开随用；若用全能签担心日后掉签需要卸载重装，可点下方「更换文件夹」存到 iCloud 云盘或「我的 iPhone」下的新建独立文件夹。")
+                        .font(.system(size: 11))
+                        .foregroundColor(palette.muted)
+                        .lineSpacing(3)
                 }
 
                 HStack(spacing: 10) {
                     Button {
                         vm.markTransientLeave()
-                        showBindFolderPicker = true
+                        activeImporter = .bindFolder
+                        showSystemImporter = true
                     } label: {
-                        Text(vm.prefs.autoExternalBackup ? "更换实时备份目录" : "选择文件夹开启实时备份")
+                        Text("更换备份文件夹")
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity)
@@ -1287,11 +1330,15 @@ struct BackupSubView: View {
                     }
 
                     Button {
-                        if vm.prefs.autoExternalBackup && vm.prefs.externalBookmarkData != nil {
+                        let defHasBackup = FileManager.default.fileExists(
+                            atPath: BackupManager.defaultMirrorDirectory.appendingPathComponent("manifest.json").path
+                        )
+                        if BackupManager.isUsingCustomFolder || defHasBackup {
                             showRestoreChoice = true
                         } else {
                             vm.markTransientLeave()
-                            showRestoreFolderPicker = true
+                            activeImporter = .restoreFolder
+                            showSystemImporter = true
                         }
                     } label: {
                         Text("一键 1:1 还原")
@@ -1303,20 +1350,21 @@ struct BackupSubView: View {
                     }
                 }
 
-                if vm.prefs.autoExternalBackup {
-                    Button("关闭实时自动备份（目录里已有备份保留不动）") {
-                        BackupManager.disableExternalMirror()
-                        vm.showToast("已关闭实时自动备份")
+                if BackupManager.isUsingCustomFolder {
+                    Button("切回默认备份目录") {
+                        BackupManager.switchToDefaultFolder()
+                        vm.showToast("已切回默认实时备份目录")
                     }
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(palette.muted)
-                    .padding(.top, 2)
                 }
             }
             .padding(14)
             .background(RoundedRectangle(cornerRadius: 14).fill(palette.card))
             .confirmationDialog("一键从实时备份 1:1 还原", isPresented: $showRestoreChoice, titleVisibility: .visible) {
-                Button("从当前绑定目录「\(vm.prefs.externalFolderName)」还原") {
+                Button(BackupManager.isUsingCustomFolder
+                       ? "从当前目录「\(vm.prefs.externalFolderName)」还原"
+                       : "从当前默认备份目录还原") {
                     do {
                         let msg = try BackupManager.restoreFromBoundFolder()
                         vm.profileChanged()
@@ -1327,7 +1375,8 @@ struct BackupSubView: View {
                 }
                 Button("选择其它实时备份文件夹还原…") {
                     vm.markTransientLeave()
-                    showRestoreFolderPicker = true
+                    activeImporter = .restoreFolder
+                    showSystemImporter = true
                 }
                 Button("取消", role: .cancel) {}
             } message: {
@@ -1353,7 +1402,8 @@ struct BackupSubView: View {
 
                 Button {
                     vm.markTransientLeave()
-                    showImportZipPicker = true
+                    activeImporter = .importZip
+                    showSystemImporter = true
                 } label: {
                     Text("导入备份包（按 ID 只增不覆盖）")
                         .font(.system(size: 14, weight: .bold))
@@ -1376,40 +1426,46 @@ struct BackupSubView: View {
         .sheet(item: $exportingURL) { item in
             ShareActivityView(url: item.url)
         }
-        .sheet(isPresented: $showImportZipPicker) {
-            DocumentPickerView(folderMode: false) { url in
-                guard let u = url else { return }
-                let acc = u.startAccessingSecurityScopedResource()
-                defer { if acc { u.stopAccessingSecurityScopedResource() } }
-                do {
-                    let msg = try BackupManager.importZip(from: u)
-                    vm.profileChanged()
-                    vm.showToast(msg)
-                } catch {
-                    vm.showToast("导入失败：\(error.localizedDescription)")
-                }
-            }
-        }
-        .sheet(isPresented: $showBindFolderPicker) {
-            DocumentPickerView(folderMode: true) { url in
-                guard let u = url else { return }
-                if BackupManager.bindExternalFolder(u) {
-                    vm.showToast("已开启免手动实时自动备份！")
-                } else {
-                    vm.showToast("绑定目录失败，请换一个本地或 iCloud 文件夹重试")
-                }
-            }
-        }
-        .sheet(isPresented: $showRestoreFolderPicker) {
-            DocumentPickerView(folderMode: true) { url in
-                guard let u = url else { return }
-                do {
-                    let msg = try BackupManager.restoreFromExternalFolder(u)
-                    _ = BackupManager.bindExternalFolder(u)
-                    vm.profileChanged()
-                    vm.showToast(msg)
-                } catch {
-                    vm.showToast("恢复失败：\(error.localizedDescription)")
+        .fileImporter(
+            isPresented: $showSystemImporter,
+            allowedContentTypes: importerAllowedTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            let purpose = activeImporter
+            activeImporter = nil
+            switch result {
+            case .failure(let err):
+                vm.showToast("未完成选择：\(err.localizedDescription)")
+            case .success(let urls):
+                guard let u = urls.first else { return }
+                switch purpose {
+                case .bindFolder:
+                    if BackupManager.bindExternalFolder(u) {
+                        vm.showToast("✓ 已切换备份目录并开启实时备份！")
+                    } else {
+                        vm.showToast("无法写入该目录，请选 iCloud 云盘或新建普通文件夹")
+                    }
+                case .restoreFolder:
+                    do {
+                        let msg = try BackupManager.restoreFromExternalFolder(u)
+                        _ = BackupManager.bindExternalFolder(u)
+                        vm.profileChanged()
+                        vm.showToast(msg)
+                    } catch {
+                        vm.showToast("还原失败：\(error.localizedDescription)")
+                    }
+                case .importZip:
+                    let acc = u.startAccessingSecurityScopedResource()
+                    defer { if acc { u.stopAccessingSecurityScopedResource() } }
+                    do {
+                        let msg = try BackupManager.importZip(from: u)
+                        vm.profileChanged()
+                        vm.showToast(msg)
+                    } catch {
+                        vm.showToast("导入失败：\(error.localizedDescription)")
+                    }
+                case .none:
+                    break
                 }
             }
         }
@@ -1547,6 +1603,11 @@ struct AboutView: View {
     var palette: ThemePalette { vm.prefs.palette }
 
     private let history: [(String, String, [String])] = [
+        ("2026-12-03 15:10", "实时自动备份一键直开开关 · 修复 iOS 26 文件夹选择", [
+            "数据备份页新增「开启实时自动备份」直接开关：无需先选文件夹，点一下开关立即在默认目录自动开启 1:1 实时备份",
+            "修复 iOS 26 液态玻璃系统下文件夹选择器点击「打开」无响应的问题（升级为苹果原生 SwiftUI fileImporter 接口）",
+            "支持随时点击「更换备份文件夹」切到 iCloud 云盘或外部独立文件夹，选完自动保持开启状态"
+        ]),
         ("2026-12-03 09:50", "1:1 增量实时自动备份 · 改删同步变 · 免手动导出", [
             "设置 → 数据备份全面升级为「1:1 增量实时自动备份」：只需首次选定一次外部文件夹（支持我的 iPhone 或 iCloud 云盘），全程免手动导出",
             "发布记录、修改内容、移入暂弃箱、新建/重命名本子、换头像昵称、多设备同步后，后台自动增量对齐",
@@ -1575,10 +1636,10 @@ struct AboutView: View {
     var body: some View {
         SubPageScaffold(title: "版本与更新记录", palette: palette, onBack: { vm.goBack() }) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("此刻  v2.4 (iOS Native)")
+                Text("此刻  v2.5 (iOS Native)")
                     .font(.system(size: 22, weight: .bold))
                     .foregroundColor(palette.accent)
-                Text("内部版本 12 · 2026-12-03 构建")
+                Text("内部版本 13 · 2026-12-03 构建")
                     .font(.system(size: 12))
                     .foregroundColor(palette.muted)
                 Text("无需账号 · 无需服务器 · 数据只在这台设备和你授权的群里")

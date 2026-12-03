@@ -5,7 +5,7 @@ import android.widget.LinearLayout;
 
 /**
  * 设置 → 数据备份：
- * 1. 实时自动备份（选一次外部目录，之后发布/修改/删除/清空暂弃箱/本子/同步均自动 1:1 增量备份，免手动）；
+ * 1. 实时自动备份（顶部一键开关直开，无需先选文件夹；也可随时更换外部文件夹防卸载）；
  * 2. 手动打包导出 / 导入单个 .zip 备份包。
  */
 public class BackupSettingsPage extends SubPage {
@@ -16,34 +16,36 @@ public class BackupSettingsPage extends SubPage {
         body().addView(section("⚡ 实时自动备份（推荐 · 免手动）"));
         LinearLayout gLive = group();
         final boolean liveOn = h.prefs.autoMirrorEnabled();
+        final boolean customFolder = h.prefs.hasCustomMirrorFolder();
         String folder = h.prefs.autoMirrorFolderName();
         long lastMirror = h.prefs.lastAutoMirrorAt();
 
-        String statusSub = liveOn
-                ? ("已绑定目录：「" + (folder.isEmpty() ? "已选文件夹" : folder) + "」\n"
-                        + "最近自动对齐：" + (lastMirror == 0 ? "刚刚绑定" : Fmt.full(lastMirror)))
-                : "未开启 · 只需选一次外部文件夹，之后发布、修改、删除都会自动实时同步进备份，完全不用手动点导出";
-        gLive.addView(row(liveOn ? "✓ 实时自动备份已开启" : "实时自动备份未开启", statusSub, null));
+        gLive.addView(switchRow("开启实时自动备份", liveOn, new View.OnClickListener() {
+            @Override public void onClick(View v) { h.toggleLiveBackup(); }
+        }));
         gLive.addView(Ui.line(getContext()));
-        gLive.addView(row(liveOn ? "更换实时备份文件夹" : "选择文件夹并开启实时自动备份",
-                "建议新建或选择一个专门存放「此刻」备份的外部文件夹（卸载 App 也不会被删）",
-                new View.OnClickListener() {
-                    @Override public void onClick(View v) { h.bindLiveBackupFolder(); }
-                }));
+
+        String locTitle = customFolder
+                ? ("当前存放位置：自定义文件夹「" + folder + "」")
+                : "当前存放位置：默认目录（点此可更换外部文件夹）";
+        String locSub = (liveOn && lastMirror > 0 ? "最近实时同步：" + Fmt.full(lastMirror) + "\n" : "")
+                + "默认目录点开开关即生效；若希望卸载 App 后备份仍留在手机里，点此选一个外部文件夹（选完自动保持开启）";
+        gLive.addView(row(locTitle, locSub, new View.OnClickListener() {
+            @Override public void onClick(View v) { h.bindLiveBackupFolder(); }
+        }));
+        if (customFolder) {
+            gLive.addView(Ui.line(getContext()));
+            gLive.addView(row("切回默认备份目录", "取消自定义外部文件夹，回到默认目录",
+                    new View.OnClickListener() {
+                        @Override public void onClick(View v) { h.switchToDefaultLiveBackupFolder(); }
+                    }));
+        }
         gLive.addView(Ui.line(getContext()));
         gLive.addView(row("一键从实时备份 1:1 还原",
                 "重装 App 或换机后，按实时备份目录里的最新状态（含修改与删除）1:1 完整还原",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) { h.askRestoreLiveBackup(); }
                 }));
-        if (liveOn) {
-            gLive.addView(Ui.line(getContext()));
-            gLive.addView(row("关闭实时自动备份",
-                    "停止后续自动写入（文件夹里已有的备份文件会原样保留）",
-                    new View.OnClickListener() {
-                        @Override public void onClick(View v) { h.disableLiveBackup(); }
-                    }));
-        }
         gLive.addView(Ui.line(getContext()));
         gLive.addView(note("严格 1:1 增量机制：发新记录只拷新增照片/视频，不重复打包旧视频；"
                 + "修改记录实时更新；在暂弃箱里彻底删除记录时，备份文件夹里对应的记录和媒体原文件也会一并清理干净。"));

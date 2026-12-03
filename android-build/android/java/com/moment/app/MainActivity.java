@@ -1008,23 +1008,92 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 一键从实时备份目录 1:1 完整还原（若当前已绑定目录可直接还原，也可重新选择目录还原）。 */
+    /** 一键直接切换「开启实时自动备份」（无需先选文件夹）。 */
+    public void toggleLiveBackup() {
+        boolean next = !prefs.autoMirrorEnabled();
+        prefs.autoMirrorEnabled(next);
+        if (next) {
+            toast("✓ 实时自动备份已开启！");
+            refresh();
+            LiveBackup.mirrorImmediate(this, new LiveBackup.Callback() {
+                @Override public void done(final boolean ok, final String msg) {
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (!ok) toast(msg);
+                            refresh();
+                        }
+                    });
+                }
+            });
+        } else {
+            toast("已关闭实时自动备份（目录里已有备份保留不动）");
+            refresh();
+        }
+    }
+
+    public void switchToDefaultLiveBackupFolder() {
+        prefs.autoMirrorTreeUri("");
+        prefs.autoMirrorFolderName("");
+        prefs.autoMirrorEnabled(true);
+        toast("已切回默认实时备份目录");
+        refresh();
+        LiveBackup.trigger(this);
+    }
+
+    /** 一键从实时备份目录 1:1 完整还原（支持当前自定义目录、默认目录或新选外部目录）。 */
     public void askRestoreLiveBackup() {
-        if (prefs.autoMirrorEnabled()) {
-            String dirName = prefs.autoMirrorFolderName();
+        final boolean hasCustom = prefs.hasCustomMirrorFolder();
+        final boolean hasDef = new java.io.File(LiveBackup.defaultMirrorDir(this), "manifest.json").exists();
+        if (hasCustom || hasDef) {
+            String dirName = hasCustom ? ("「" + prefs.autoMirrorFolderName() + "」") : "默认目录";
             CharSequence[] items = new CharSequence[]{
-                    "从当前绑定目录还原（「" + (dirName.isEmpty() ? "已选文件夹" : dirName) + "」）",
-                    "选择另一个实时备份文件夹还原…"
+                    "从当前备份目录还原（" + dirName + "）",
+                    "选择另一个外部实时备份文件夹还原…"
             };
             Dlg.list(this, "一键从实时备份还原", items, new Dlg.OnPick() {
                 @Override public void onPick(int which) {
-                    if (which == 0) confirmRestoreFromUri(Uri.parse(prefs.autoMirrorTreeUri()), false);
-                    else pickFolderForRestore();
+                    if (which == 0) {
+                        if (hasCustom) confirmRestoreFromUri(Uri.parse(prefs.autoMirrorTreeUri()), false);
+                        else confirmRestoreFromDefaultDir();
+                    } else {
+                        pickFolderForRestore();
+                    }
                 }
             });
         } else {
             pickFolderForRestore();
         }
+    }
+
+    private void confirmRestoreFromDefaultDir() {
+        new AlertDialog.Builder(this)
+                .setTitle("从默认实时备份 1:1 还原？")
+                .setMessage("将按默认实时备份目录里的最新状态完整还原。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("立即还原", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        new Thread(new Runnable() {
+                            @Override public void run() {
+                                try {
+                                    final String msg = LiveBackup.restoreFromLocalDir(
+                                            MainActivity.this, LiveBackup.defaultMirrorDir(MainActivity.this));
+                                    runOnUiThread(new Runnable() {
+                                        @Override public void run() {
+                                            toast(msg);
+                                            profileChanged();
+                                        }
+                                    });
+                                } catch (final Exception ex) {
+                                    runOnUiThread(new Runnable() {
+                                        @Override public void run() {
+                                            toast("还原失败：" + ex.getMessage());
+                                        }
+                                    });
+                                }
+                            }
+                        }).start();
+                    }
+                }).show();
     }
 
     private void pickFolderForRestore() {

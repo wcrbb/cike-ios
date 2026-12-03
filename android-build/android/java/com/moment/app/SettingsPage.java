@@ -58,8 +58,8 @@ public class SettingsPage extends LinearLayout {
         g.addView(Ui.line(getContext()));
         g.addView(entry("数据备份",
                 h.prefs.autoMirrorEnabled()
-                        ? "实时自动备份已开启（" + h.prefs.autoMirrorFolderName() + "）"
-                        : "开启免手动实时备份、导出或导入备份",
+                        ? ("实时自动备份已开启（" + (h.prefs.hasCustomMirrorFolder() ? h.prefs.autoMirrorFolderName() : "默认目录") + "）")
+                        : "一键开启免手动实时备份、导出或导入备份",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) { h.goBackupSettings(); }
                 }));
@@ -91,7 +91,7 @@ public class SettingsPage extends LinearLayout {
         body.addView(section("关于"));
         LinearLayout g4 = group();
         TextView about = Ui.tv(getContext(),
-                "此刻 v2.4 · 私人时间轴\n\n"
+                "此刻 v2.5 · 私人时间轴\n\n"
                         + "发布默认定稿：不能撤销，作者可单独授权别人修改；没有授权的设备不能改。\n"
                         + "删除先进暂弃箱（菜单第三项），恢复可回到原时间位置，清空才彻底消失。\n"
                         + "位置默认关闭，只有你主动点「位置」时才取一次。\n"
@@ -108,7 +108,7 @@ public class SettingsPage extends LinearLayout {
 
         body.addView(section("版本"));
         LinearLayout g5 = group();
-        g5.addView(row("版本与更新记录", "当前 v2.4 · 查看每次更新的时间和内容",
+        g5.addView(row("版本与更新记录", "当前 v2.5 · 查看每次更新的时间和内容",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) { h.goAbout(); }
                 }));

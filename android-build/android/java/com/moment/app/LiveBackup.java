@@ -115,11 +115,22 @@ public final class LiveBackup {
         return "已选外部文件夹";
     }
 
-    /** 执行一次严格 1:1 增量镜像写入（调用方保证在后台线程）。 */
+    /** 默认实时备份文件夹（无需弹窗选文件夹，点一下开关即可直接开启）。 */
+    public static File defaultMirrorDir(Context app) {
+        File base = app.getExternalFilesDir(null);
+        if (base == null) base = app.getFilesDir();
+        File dir = new File(base, "实时自动备份");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    /** 执行一次严格 1:1 增量镜像写入（优先用户自定义目录，未选时自动走默认目录）。 */
     public static synchronized String mirrorNow(Context app) throws Exception {
         Prefs prefs = new Prefs(app);
         String rawUri = prefs.autoMirrorTreeUri();
-        if (rawUri == null || rawUri.isEmpty()) throw new Exception("尚未绑定备份文件夹");
+        if (rawUri == null || rawUri.isEmpty()) {
+            return mirrorToLocalDir(app, defaultMirrorDir(app));
+        }
         Uri treeUri = Uri.parse(rawUri);
         ContentResolver cr = app.getContentResolver();
 
@@ -508,5 +519,219 @@ public final class LiveBackup {
         if (low.endsWith(".mp4") || low.endsWith(".mov")) return "video/mp4";
         if (low.endsWith(".m4a") || low.endsWith(".aac")) return "audio/mp4";
         return "application/octet-stream";
+    }
+
+    /** 默认目录（File）模式的 1:1 增量实时镜像写入。 */
+    private static String mirrorToLocalDir(Context app, File rootDir) throws Exception {
+        if (!rootDir.exists()) rootDir.mkdirs();
+        File mediaDir = new File(rootDir, "media");
+        if (!mediaDir.exists()) mediaDir.mkdirs();
+
+        Prefs prefs = new Prefs(app);
+        Db db = new Db(app);
+        Store store = new Store(app);
+        try {
+            List<Models.Entry> all = db.allForBackup();
+            List<Models.Notebook> nbs = db.allNotebooks();
+
+            JSONObject records = new JSONObject();
+            records.put("schema", Backup.VERSION);
+            JSONArray nbArr = new JSONArray();
+            for (Models.Notebook n : nbs) {
+                JSONObject o = new JSONObject();
+                o.put("id", n.id);
+                o.put("name", n.name);
+                o.put("created_at", n.createdAt);
+                o.put("deleted", n.deleted);
+                nbArr.put(o);
+            }
+            records.put("notebooks", nbArr);
+
+            JSONArray enArr = new JSONArray();
+            Set<String> neededMedia = new HashSet<>();
+            for (Models.Entry e : all) {
+                if (Models.PENDING.equals(e.state)) continue;
+                enArr.put(Backup.entryJson(e));
+                for (Models.Att a : e.allMediaAtts()) {
+                    File f = store.file(a.path);
+                    if (f != null && f.exists()) neededMedia.add(f.getName());
+                }
+            }
+            records.put("entries", enArr);
+
+            JSONArray pinArr = new JSONArray();
+            for (String s : db.pinnedForBackup()) pinArr.put(new JSONObject(s));
+            records.put("pinned", pinArr);
+
+            JSONObject profile = new JSONObject();
+            profile.put("name", prefs.deviceName());
+            profile.put("avatar", prefs.avatar());
+            profile.put("profile_rev", prefs.profileRev());
+            records.put("profile", profile);
+
+            long now = System.currentTimeMillis();
+            JSONObject manifest = new JSONObject();
+            manifest.put("format", Backup.FORMAT);
+            manifest.put("mode", "live-mirror-v1");
+            manifest.put("version", Backup.VERSION);
+            manifest.put("app", "此刻");
+            manifest.put("created_at", now);
+            manifest.put("updated_at", now);
+            manifest.put("device_id", prefs.deviceId());
+            manifest.put("entries", enArr.length());
+            manifest.put("media_files", neededMedia.size());
+            manifest.put("schema_version", 2);
+
+            for (String fn : neededMedia) {
+                File src = new File(store.mediaDir, fn);
+                if (!src.exists()) continue;
+                File dst = new File(mediaDir, fn);
+                if (dst.exists() && dst.length() == src.length() && dst.length() > 0) continue;
+                InputStream in = new FileInputStream(src);
+                FileOutputStream out = new FileOutputStream(dst);
+                try { Store.copy(in, out); }
+                finally {
+                    try { in.close(); } catch (Exception ignored) {}
+                    try { out.flush(); out.close(); } catch (Exception ignored) {}
+                }
+            }
+
+            File[] existing = mediaDir.listFiles();
+            if (existing != null) {
+                for (File ef : existing) {
+                    if (ef.isFile() && !neededMedia.contains(ef.getName())) ef.delete();
+                }
+            }
+
+            writeLocalFileAtomically(new File(rootDir, "records.json"), records.toString().getBytes(UTF8));
+            writeLocalFileAtomically(new File(rootDir, "manifest.json"), manifest.toString().getBytes(UTF8));
+            prefs.lastAutoMirrorAt(now);
+            return "实时自动备份已开启（共 " + enArr.length() + " 条记录）";
+        } finally {
+            db.close();
+        }
+    }
+
+    private static void writeLocalFileAtomically(File target, byte[] bytes) throws Exception {
+        File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
+        FileOutputStream out = new FileOutputStream(tmp);
+        try {
+            out.write(bytes);
+            out.flush();
+        } finally {
+            out.close();
+        }
+        if (target.exists()) target.delete();
+        tmp.renameTo(target);
+    }
+
+    /** 从本地默认备份目录 1:1 还原。 */
+    public static synchronized String restoreFromLocalDir(Context app, File rootDir) throws Exception {
+        File mf = new File(rootDir, "manifest.json");
+        File rf = new File(rootDir, "records.json");
+        if (!mf.exists() || !rf.exists()) {
+            throw new Exception("默认备份目录尚未生成记录，请选择外部备份文件夹还原");
+        }
+        String recText = readLocalString(rf);
+        JSONObject records = new JSONObject(recText);
+        Db db = new Db(app);
+        Store store = new Store(app);
+        Prefs prefs = new Prefs(app);
+        try {
+            int restoredMedia = 0;
+            File mediaDir = new File(rootDir, "media");
+            File[] files = mediaDir.listFiles();
+            if (files != null) {
+                for (File src : files) {
+                    if (!src.isFile()) continue;
+                    File dst = new File(store.mediaDir, src.getName());
+                    if (dst.exists() && dst.length() == src.length() && dst.length() > 0) continue;
+                    InputStream in = new FileInputStream(src);
+                    FileOutputStream out = new FileOutputStream(dst);
+                    try { Store.copy(in, out); }
+                    finally {
+                        try { in.close(); } catch (Exception ignored) {}
+                        try { out.flush(); out.close(); } catch (Exception ignored) {}
+                    }
+                    restoredMedia++;
+                }
+            }
+
+            Set<String> backupBookIds = new HashSet<>();
+            JSONArray nbs = records.optJSONArray("notebooks");
+            if (nbs != null) {
+                for (int i = 0; i < nbs.length(); i++) {
+                    JSONObject o = nbs.getJSONObject(i);
+                    Models.Notebook n = new Models.Notebook();
+                    n.id = o.getString("id");
+                    n.name = o.optString("name", "未命名");
+                    n.createdAt = o.optLong("created_at", System.currentTimeMillis());
+                    n.deleted = o.optInt("deleted", 0);
+                    db.mergeNotebook(n);
+                    backupBookIds.add(n.id);
+                }
+            }
+            for (Models.Notebook localNb : db.allNotebooks()) {
+                if (!Db.DEFAULT_NOTEBOOK.equals(localNb.id) && !backupBookIds.contains(localNb.id)) {
+                    db.deleteNotebook(localNb.id);
+                }
+            }
+
+            Set<String> backupEntryIds = new HashSet<>();
+            JSONArray ens = records.optJSONArray("entries");
+            int restoredEntries = 0;
+            if (ens != null) {
+                for (int i = 0; i < ens.length(); i++) {
+                    Models.Entry e = Backup.parseEntry(ens.getJSONObject(i));
+                    if (e == null) continue;
+                    if (prefs.deviceId().equals(e.deviceId)) e.origin = 0;
+                    for (Models.Att a : e.allMediaAtts()) {
+                        if (a.path != null) a.path = new File(a.path).getName();
+                    }
+                    if (e.rev <= 0) e.rev = db.nextRev();
+                    db.saveEdit(e);
+                    backupEntryIds.add(e.id);
+                    restoredEntries++;
+                }
+            }
+            for (Models.Entry local : db.allForBackup()) {
+                if (!backupEntryIds.contains(local.id)) {
+                    db.hardDelete(local.id);
+                    store.deleteFiles(local);
+                }
+            }
+
+            db.clearAllPins();
+            JSONArray pins = records.optJSONArray("pinned");
+            if (pins != null) {
+                for (int i = 0; i < pins.length(); i++) {
+                    JSONObject o = pins.optJSONObject(i);
+                    if (o != null) db.setPinnedAt(o.optString("id", ""), o.optLong("at", 0));
+                }
+            }
+            JSONObject prof = records.optJSONObject("profile");
+            if (prof != null) {
+                String name = prof.optString("name", "");
+                String avatar = prof.optString("avatar", "");
+                if (!name.isEmpty()) prefs.deviceName(name);
+                if (!avatar.isEmpty()) prefs.avatar(avatar);
+            }
+            db.finalizeExpired(System.currentTimeMillis());
+            return "已 1:1 完整还原 " + restoredEntries + " 条记录"
+                    + (restoredMedia > 0 ? "（补回 " + restoredMedia + " 个媒体文件）" : "");
+        } finally {
+            db.close();
+        }
+    }
+
+    private static String readLocalString(File f) throws Exception {
+        InputStream in = new FileInputStream(f);
+        try {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            Store.copy(in, bo);
+            return new String(bo.toByteArray(), UTF8);
+        } finally {
+            in.close();
+        }
     }
 }

@@ -27,9 +27,12 @@ public final class Prefs {
     public boolean remindExport() { return p.getBoolean("remind_export", true); }
     public void remindExport(boolean b) { p.edit().putBoolean("remind_export", b).apply(); }
 
-    // ---------- 外部目录 1:1 增量实时自动备份（SAF 持久授权） ----------
+    // ---------- 外部目录 1:1 增量实时自动备份（支持一键直开默认目录 + 可选 SAF 文件夹） ----------
     public boolean autoMirrorEnabled() {
-        return p.getBoolean("auto_mirror_enabled", false) && !autoMirrorTreeUri().isEmpty();
+        return p.getBoolean("auto_mirror_enabled", false);
+    }
+    public boolean hasCustomMirrorFolder() {
+        return !autoMirrorTreeUri().isEmpty();
     }
     public void autoMirrorEnabled(boolean b) {
         p.edit().putBoolean("auto_mirror_enabled", b).apply();
